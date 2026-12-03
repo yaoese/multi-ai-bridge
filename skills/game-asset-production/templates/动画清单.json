@@ -1,0 +1,36 @@
+{
+  "template": true,
+  "说明": "示例约定，不是导入器格式。所有值都要换成实际项目里查到的值。",
+  "asset": "example-creature",
+  "source_file": "authoring/creature.blend",
+  "export_file": "export/creature.fbx",
+  "export_sha256": null,
+  "units": "meters",
+  "forward_axis": null,
+  "up_axis": null,
+  "runtime_rig": "Creature_Runtime",
+  "movement_authority": "controller",
+  "clips": [
+    {
+      "name": "Walk",
+      "fps": 30,
+      "start_frame": 1,
+      "end_frame": 31,
+      "endpoint_convention": "示例包含重复的接缝帧；以实际导出的时长为准。时长 = (末帧 - 首帧) / fps",
+      "loop": true,
+      "root_motion": false,
+      "events": [
+        { "name": "foot_contact_left", "time_seconds": null, "frame": null }
+      ],
+      "measured_export_duration_seconds": null
+    }
+  ],
+  "materials": [],
+  "verification": {
+    "reopened_source": false,
+    "copied_export_imported": false,
+    "sampled_poses": [],
+    "native_game_verified": false
+  },
+  "human_review": { "state": "pending", "scope": null }
+}

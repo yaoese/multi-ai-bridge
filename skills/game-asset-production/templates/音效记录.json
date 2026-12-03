@@ -1,0 +1,38 @@
+{
+  "template": true,
+  "说明": "单个音效的示例记录。文件路径和测量值必须来自实际项目。",
+  "cue_id": "example-melee-contact",
+  "event_source": null,
+  "trigger_condition": "confirmed-contact",
+  "exclude": ["cancelled-windup", "unrelated-periodic-damage"],
+  "master": {
+    "path": null,
+    "sha256": null,
+    "provider_or_library": null,
+    "model_or_voice": null,
+    "licence_or_provenance": null
+  },
+  "derivative": {
+    "path": null,
+    "trim_start_seconds": null,
+    "trim_end_seconds": null,
+    "fade_in_seconds": null,
+    "fade_out_seconds": null,
+    "gain_db": null
+  },
+  "measured_transient_seconds": null,
+  "playback": {
+    "bus": "physical-sfx",
+    "cooldown_seconds": null,
+    "priority": null,
+    "concurrency_limit": null,
+    "pitch_variation": null
+  },
+  "checks": {
+    "full_file_listened": false,
+    "clipping_checked": false,
+    "native_contact_alignment": false,
+    "crowd_mix": false
+  },
+  "human_review": { "source": "pending", "native_mix": "pending" }
+}

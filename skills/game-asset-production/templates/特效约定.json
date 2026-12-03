@@ -1,0 +1,23 @@
+{
+  "template": true,
+  "说明": "示例记录，不是可执行的引擎配置。所有事件名都要对照实际项目查到的名字替换。",
+  "effect": "example-leaf-guard",
+  "gameplay_changes": "none",
+  "attachment": { "owner": "caster", "anchor": null, "space": "local" },
+  "layers": [
+    { "name": "orbiting-leaves", "technique": "particles-or-mesh-instances", "budget": null },
+    { "name": "wind-ribbon", "technique": "mesh-and-shader", "budget": null }
+  ],
+  "timing_authority": "existing-ability-state",
+  "events": { "start": null, "sustain": null, "complete": null, "interrupt": null },
+  "cleanup_on": ["interrupt", "death", "despawn", "pool-return", "scene-unload"],
+  "reuse_reset": ["owner", "target", "transforms", "particles", "shader-state", "pending-callbacks"],
+  "verification": {
+    "native_repeat_activation": false,
+    "interrupt": false,
+    "target_loss": false,
+    "gameplay_camera": false,
+    "bright_and_dark_ground": false
+  },
+  "human_review": { "state": "pending", "scope": null }
+}

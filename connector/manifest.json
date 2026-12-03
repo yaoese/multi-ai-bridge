@@ -1,0 +1,95 @@
+{
+  "manifest_version": "0.3",
+  "name": "ai-bridge",
+  "display_name": "AI Bridge (GPT + Gemini)",
+  "version": "2.5.0",
+  "description": "让 Claude 通过本机已登录的 Codex CLI、Antigravity CLI 和 Unity CLI，协调 GPT、Gemini 一起工作：问答、并排对比、GPT 出图、操作 Unity。",
+  "author": { "name": "multi-ai-bridge contributors" },
+  "license": "MIT",
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.js"],
+      "env": {
+        "AI_BRIDGE_PROXY": "${user_config.proxy}",
+        "AI_BRIDGE_CODEX_CMD": "${user_config.codex_cmd}",
+        "AI_BRIDGE_GEMINI_CMD": "${user_config.gemini_cmd}",
+        "AI_BRIDGE_GEMINI_MODEL": "${user_config.gemini_model}",
+        "AI_BRIDGE_UNITY_CMD": "${user_config.unity_cmd}",
+        "AI_BRIDGE_ALLOW_FULL_ACCESS": "${user_config.allow_full_access}",
+        "AI_BRIDGE_FULL_ACCESS_DIRS": "${user_config.full_access_dirs}",
+        "AI_BRIDGE_HOME": "${user_config.core_dir}"
+      }
+    }
+  },
+  "tools": [
+    { "name": "ask_gpt", "description": "通过 Codex CLI 向 GPT 提问，可附图片" },
+    { "name": "ask_gemini", "description": "通过 Antigravity CLI 或 Gemini CLI 向 Gemini 提问" },
+    { "name": "ask_both", "description": "同时向 GPT 和 Gemini 提问，并排返回" },
+    { "name": "gpt_image", "description": "让 GPT 生成图片并保存到指定文件夹，支持参考图和批量并行" },
+    { "name": "unity_cli", "description": "在本机运行 Unity CLI，查看和操控 Unity 编辑器与项目" },
+    { "name": "job_result", "description": "取回后台任务的结果" },
+    { "name": "bridge_status", "description": "检查各命令行工具是否可用" }
+  ],
+  "user_config": {
+    "proxy": {
+      "type": "string",
+      "title": "代理地址",
+      "description": "例如 http://127.0.0.1:7890。不需要代理就留空。",
+      "default": "",
+      "required": false
+    },
+    "codex_cmd": {
+      "type": "string",
+      "title": "Codex 命令",
+      "description": "命令名或完整路径。macOS 上从桌面应用启动时可能找不到终端里装的命令，找不到就填完整路径（终端里运行 which codex 查看）。",
+      "default": "codex",
+      "required": false
+    },
+    "gemini_cmd": {
+      "type": "string",
+      "title": "Gemini 命令",
+      "description": "填 agy 使用 Antigravity CLI（推荐）；填 gemini 使用旧版 Gemini CLI。也可以填完整路径。",
+      "default": "agy",
+      "required": false
+    },
+    "gemini_model": {
+      "type": "string",
+      "title": "Gemini 默认模型（可选）",
+      "description": "留空则由 CLI 自动选择。可用模型取决于你的 Google 订阅。",
+      "default": "",
+      "required": false
+    },
+    "unity_cmd": {
+      "type": "string",
+      "title": "Unity CLI 命令（可选）",
+      "description": "不用 Unity 可以不管。命令名或完整路径。",
+      "default": "unity",
+      "required": false
+    },
+    "allow_full_access": {
+      "type": "boolean",
+      "title": "允许 GPT 完全访问（危险）",
+      "description": "开启后，Claude 可以让 GPT 关闭 Codex 沙箱，在你电脑上执行任意命令、读写任意文件。默认关闭，只在你确实需要时开启。",
+      "default": false,
+      "required": false
+    },
+    "full_access_dirs": {
+      "type": "string",
+      "title": "完全访问白名单目录（可选）",
+      "description": "在这些目录里工作时自动关闭 Codex 沙箱。多个目录用分号（Windows）或冒号（macOS / Linux）分隔。留空表示没有。",
+      "default": "",
+      "required": false
+    },
+    "core_dir": {
+      "type": "string",
+      "title": "核心文件夹（开发用，可选）",
+      "description": "填一个包含 ai-bridge-core.mjs 的文件夹，连接器会改用它，并在文件改动后自动热更新。普通用户留空。",
+      "default": "",
+      "required": false
+    }
+  },
+  "compatibility": { "platforms": ["win32", "darwin", "linux"] }
+}

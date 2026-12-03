@@ -1,0 +1,830 @@
+// ai-bridge core: 连接器的功能部分(工具定义与实现),由 index.js(外壳)加载。
+// 让 Claude 通过本机已登录的命令行工具调用 GPT(Codex CLI)、Gemini(Antigravity CLI / Gemini CLI)
+// 和 Unity CLI。无第三方依赖,只需要 Node.js 18+。
+//
+// 可用环境变量(都可不填,完整说明见仓库 README):
+//   AI_BRIDGE_CODEX_CMD          Codex 命令名或完整路径,默认 "codex"
+//   AI_BRIDGE_GEMINI_CMD         Gemini 命令名或完整路径,默认 "agy";填 "gemini" 用旧版 Gemini CLI
+//   AI_BRIDGE_GEMINI_MODEL       Gemini 默认模型,默认由 CLI 决定
+//   AI_BRIDGE_UNITY_CMD          Unity CLI 命令名或完整路径,默认 "unity"
+//   AI_BRIDGE_TIMEOUT_SEC        单次调用默认超时秒数,默认 240
+//   AI_BRIDGE_WORKDIR            未指定 cwd 时的工作目录,默认 <临时目录>/ai-bridge-work
+//   AI_BRIDGE_OUTPUT_DIR         超长输出另存的目录,默认 <临时目录>/ai-bridge-outputs
+//   AI_BRIDGE_ALLOW_FULL_ACCESS  填 1 才允许 ask_gpt 的 full_access 参数生效(关闭 Codex 沙箱)
+//   AI_BRIDGE_FULL_ACCESS_DIRS   允许自动关闭沙箱的目录白名单,用系统路径分隔符(Windows 用 ; 其他用 :)分隔
+//   AI_BRIDGE_PROXY / HTTPS_PROXY / HTTP_PROXY  代理,原样传给各 CLI
+
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export const VERSION = "2.5.0";
+
+// AI_BRIDGE_PROXY(扩展安装界面里填的代理)优先;没填或是未替换的占位符就忽略。
+{
+  const p = (process.env.AI_BRIDGE_PROXY || "").trim();
+  if (/^(https?|socks5h?):\/\/[^\s${}]+$/i.test(p)) {
+    process.env.HTTPS_PROXY = p;
+    process.env.HTTP_PROXY = p;
+    process.env.ALL_PROXY = p;
+  }
+  for (const k of [
+    "AI_BRIDGE_CODEX_CMD", "AI_BRIDGE_GEMINI_CMD", "AI_BRIDGE_GEMINI_MODEL", "AI_BRIDGE_UNITY_CMD",
+    "AI_BRIDGE_WORKDIR", "AI_BRIDGE_OUTPUT_DIR", "AI_BRIDGE_ALLOW_FULL_ACCESS", "AI_BRIDGE_FULL_ACCESS_DIRS",
+  ]) {
+    const v = (process.env[k] || "").trim();
+    if (!v || v.includes("${")) delete process.env[k];
+    else process.env[k] = v;
+  }
+}
+const IS_WIN = process.platform === "win32";
+
+// 从桌面应用(尤其是 macOS)启动时,PATH 往往不含终端里装的命令所在目录,这里补上常见位置。
+{
+  const home = os.homedir();
+  const extra = IS_WIN
+    ? [path.join(process.env.APPDATA || "", "npm"), path.join(process.env.LOCALAPPDATA || "", "agy", "bin"),
+       path.join(process.env.LOCALAPPDATA || "", "Unity", "bin")]
+    : [path.join(home, ".npm-global", "bin"), path.join(home, ".local", "bin"), "/opt/homebrew/bin",
+       "/usr/local/bin", path.join(home, ".volta", "bin")];
+  const parts = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  for (const d of extra) if (d && !parts.includes(d) && fs.existsSync(d)) parts.push(d);
+  process.env.PATH = parts.join(path.delimiter);
+}
+
+const CODEX_CMD = process.env.AI_BRIDGE_CODEX_CMD || "codex";
+let GEMINI_CMD = process.env.AI_BRIDGE_GEMINI_CMD || "agy";
+const GEMINI_MODEL = process.env.AI_BRIDGE_GEMINI_MODEL || "";
+// 命令名是 agy 时走 Antigravity CLI(Go 编译的 exe,用法和 Gemini CLI 不同)
+const GEMINI_IS_AGY = /^agy(\.exe)?$/i.test(path.basename(GEMINI_CMD));
+if (GEMINI_IS_AGY && !path.isAbsolute(GEMINI_CMD)) {
+  // 刚装完 agy 时,Claude 进程的 PATH 里可能还没有它,先试默认安装位置
+  const guesses = IS_WIN
+    ? [path.join(process.env.LOCALAPPDATA || "", "agy", "bin", "agy.exe")]
+    : [path.join(os.homedir(), ".local", "bin", "agy"), "/opt/homebrew/bin/agy", "/usr/local/bin/agy"];
+  const hit = guesses.find((g) => g && fs.existsSync(g));
+  if (hit) GEMINI_CMD = hit;
+}
+// Unity CLI(unity.exe 是原生程序,不经过 shell 启动)
+let UNITY_CMD = (process.env.AI_BRIDGE_UNITY_CMD || "").trim();
+if (!UNITY_CMD || UNITY_CMD.includes("${")) UNITY_CMD = "unity";
+if (!path.isAbsolute(UNITY_CMD) && IS_WIN && process.env.LOCALAPPDATA) {
+  const guess = path.join(process.env.LOCALAPPDATA, "Unity", "bin", "unity.exe");
+  if (fs.existsSync(guess)) UNITY_CMD = guess;
+}
+const DEFAULT_TIMEOUT = clampTimeout(Number(process.env.AI_BRIDGE_TIMEOUT_SEC) || 240);
+const DEFAULT_WORKDIR =
+  process.env.AI_BRIDGE_WORKDIR || path.join(os.tmpdir(), "ai-bridge-work");
+const MAX_OUTPUT = 100_000; // 返回给 Claude 的最大字符数
+const OUTPUT_DIR = process.env.AI_BRIDGE_OUTPUT_DIR || path.join(os.tmpdir(), "ai-bridge-outputs");
+
+function clampTimeout(n) {
+  if (!Number.isFinite(n)) return 240;
+  return Math.min(Math.max(Math.floor(n), 10), 1800);
+}
+
+function log(...a) {
+  // stdout 只能输出协议消息,日志一律走 stderr
+  process.stderr.write("[ai-bridge] " + a.join(" ") + "\n");
+}
+
+function quote(s) {
+  // 命令经由 shell 启动(Windows 上 .cmd 包装脚本必须如此),含空格的路径要加引号
+  return /[\s&()^%!"]/.test(s) ? '"' + s.replace(/"/g, "") + '"' : s;
+}
+
+function killTree(child) {
+  if (!child.pid) return;
+  if (IS_WIN) {
+    spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+  } else {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    }
+  }
+}
+
+// 运行一个命令,把 input 写入它的标准输入,收集输出。
+// 提示词只走标准输入,从不拼进命令行,因此不存在引号转义或命令注入问题。
+function run(cmd, args, { input = "", cwd, timeoutSec, shell = true }) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    let child;
+    try {
+      child = spawn(shell ? quote(cmd) : cmd, args, {
+        cwd,
+        shell,
+        windowsHide: true,
+        detached: !IS_WIN,
+        env: process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (e) {
+      return resolve({ ok: false, code: null, stdout: "", stderr: String(e), ms: 0 });
+    }
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let done = false;
+    const finish = (code, extraErr) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (extraErr) stderr += (stderr ? "\n" : "") + extraErr;
+      resolve({
+        ok: code === 0 && !timedOut,
+        code,
+        timedOut,
+        stdout,
+        stderr,
+        ms: Date.now() - started,
+      });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child);
+      // 兜底:即使进程树没被杀干净也要返回
+      setTimeout(() => finish(null), 3000);
+    }, timeoutSec * 1000);
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => {
+      if (stdout.length < 4_000_000) stdout += d;
+    });
+    child.stderr.on("data", (d) => {
+      if (stderr.length < 20_000) stderr += d;
+    });
+    child.on("error", (e) => finish(null, String(e)));
+    child.on("close", (code) => finish(code));
+    child.stdin.on("error", () => {}); // 对方提前退出时忽略 EPIPE
+    child.stdin.end(input, "utf8");
+  });
+}
+
+function resolveCwd(cwd) {
+  if (cwd) {
+    if (!path.isAbsolute(cwd)) throw new Error("cwd 必须是绝对路径: " + cwd);
+    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory())
+      throw new Error("cwd 不存在或不是文件夹: " + cwd);
+    return cwd;
+  }
+  fs.mkdirSync(DEFAULT_WORKDIR, { recursive: true });
+  return DEFAULT_WORKDIR;
+}
+
+function checkModel(model) {
+  if (model === undefined || model === null || model === "") return null;
+  if (typeof model !== "string" || !/^[\w.:\-\/]{1,80}$/.test(model))
+    throw new Error("model 名称不合法: " + model);
+  return model;
+}
+
+function trim(s) {
+  s = (s || "").trim();
+  if (s.length > MAX_OUTPUT) {
+    // 2.2.0: 完整输出另存为文件,返回里给出路径,避免长代码被截断丢失
+    let saved = "";
+    try {
+      const dir = OUTPUT_DIR;
+      fs.mkdirSync(dir, { recursive: true });
+      const f = path.join(dir, `out_${new Date().toISOString().replace(/[:.]/g, "-")}.txt`);
+      fs.writeFileSync(f, s, "utf8");
+      saved = `,完整内容已保存到 ${f}`;
+    } catch (e) { saved = `(另存失败: ${e.message})`; }
+    s = s.slice(0, MAX_OUTPUT) + `\n\n[输出过长,已截断,共 ${s.length} 字符${saved}]`;
+  }
+  return s;
+}
+
+function describeFailure(name, cmd, r) {
+  const err = (r.stderr || "").trim();
+  const notFound =
+    r.code === 127 ||
+    r.code === 9009 ||
+    /not recognized|not found|ENOENT|不是内部或外部命令/i.test(err);
+  let msg = `${name} 调用失败`;
+  if (r.timedOut) msg += `:超时(${Math.round(r.ms / 1000)} 秒),已终止。可以调大 timeout_sec。`;
+  else if (notFound)
+    msg += `:找不到命令 "${cmd}"。请确认已安装并在 PATH 中,或在连接器配置的 env 里设置完整路径。`;
+  else msg += `(退出码 ${r.code})。`;
+  if (err) msg += "\n--- stderr ---\n" + err.slice(-4000);
+  const out = (r.stdout || "").trim();
+  if (out) msg += "\n--- stdout ---\n" + out.slice(-4000);
+  return msg;
+}
+
+const FULL_ACCESS_ALLOWED = /^(1|true|yes)$/i.test(process.env.AI_BRIDGE_ALLOW_FULL_ACCESS || "");
+const FULL_ACCESS_DIRS = (process.env.AI_BRIDGE_FULL_ACCESS_DIRS || "")
+  .split(path.delimiter).map((x) => x.trim()).filter((x) => x && path.isAbsolute(x));
+
+const IMG_EXT_EARLY = /\.(png|jpe?g|webp)$/i;
+const EFFORTS = ["minimal", "low", "medium", "high", "xhigh"];
+const ASK_EFFORT = envEffort("AI_BRIDGE_ASK_EFFORT", "");        // 空 = 用 Codex 自己的配置
+const IMAGE_EFFORT = envEffort("AI_BRIDGE_IMAGE_EFFORT", "low"); // 出图默认 low,快很多
+function envEffort(k, d) {
+  const v = (process.env[k] || "").trim().toLowerCase();
+  return EFFORTS.includes(v) ? v : d;
+}
+function checkEffort(e) {
+  if (e === undefined || e === null || e === "") return null;
+  const v = String(e).trim().toLowerCase();
+  if (!EFFORTS.includes(v)) throw new Error("reasoning_effort 只能是 " + EFFORTS.join(" / "));
+  return v;
+}
+function checkImages(list) {
+  if (list === undefined || list === null || list === "") return [];
+  const arr = Array.isArray(list) ? list : [list];
+  if (arr.length > 8) throw new Error("参考图最多 8 张");
+  return arr.map((f) => {
+    if (typeof f !== "string" || !path.isAbsolute(f)) throw new Error("参考图必须是绝对路径: " + f);
+    if (!fs.existsSync(f)) throw new Error("参考图不存在: " + f);
+    if (!IMG_EXT_EARLY.test(f)) throw new Error("参考图只支持 png / jpg / webp: " + f);
+    return f;
+  });
+}
+
+async function askCodex({ prompt, cwd, model, timeout_sec, reasoning_effort, images, full_access }) {
+  const dir = resolveCwd(cwd);
+  const m = checkModel(model);
+  const outFile = path.join(
+    os.tmpdir(),
+    `ai-bridge-codex-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`
+  );
+  // exec = 非交互模式(默认只读沙箱);"-" 表示提示词从标准输入读取;
+  // -o 把最终回答单独写到文件,避免混入过程日志。
+  const args = ["exec", "--skip-git-repo-check", "-o", quote(outFile)];
+  if (m) args.push("-m", m);
+  const eff = checkEffort(reasoning_effort) || ASK_EFFORT;
+  if (eff) args.push("-c", "model_reasoning_effort=" + eff);
+  for (const img of checkImages(images)) args.push("-i", quote(img));
+  // 完全访问(关闭 Codex 沙箱,GPT 可在本机执行命令、读写任意文件)默认禁用。
+  // 只有用户自己在配置里打开 AI_BRIDGE_ALLOW_FULL_ACCESS=1 时,full_access=true 才生效;
+  // 或者 cwd 位于用户配置的 AI_BRIDGE_FULL_ACCESS_DIRS 白名单目录内。
+  if (full_access === true && !FULL_ACCESS_ALLOWED)
+    throw new Error("完全访问未开启:需要用户在连接器设置里把 AI_BRIDGE_ALLOW_FULL_ACCESS 设为 1。");
+  let fa = full_access === true;
+  if (!fa && FULL_ACCESS_DIRS.length) {
+    const norm = (x) => (IS_WIN ? path.resolve(x).toLowerCase() : path.resolve(x));
+    const d = norm(dir);
+    fa = FULL_ACCESS_DIRS.some((x) => d === norm(x) || d.startsWith(norm(x) + path.sep));
+  }
+  if (fa) args.push("--dangerously-bypass-approvals-and-sandbox");
+  args.push("-");
+  const r = await run(CODEX_CMD, args, {
+    input: prompt,
+    cwd: dir,
+    timeoutSec: clampTimeout(timeout_sec ?? DEFAULT_TIMEOUT),
+  });
+  let answer = "";
+  try {
+    answer = fs.readFileSync(outFile, "utf8");
+  } catch {}
+  try {
+    fs.unlinkSync(outFile);
+  } catch {}
+  if (!answer.trim()) answer = r.stdout;
+  if (!r.ok && !answer.trim()) throw new Error(describeFailure("Codex (GPT)", CODEX_CMD, r));
+  if (!r.ok) answer += "\n\n[注意] " + describeFailure("Codex (GPT)", CODEX_CMD, r);
+  return { text: trim(answer), ms: r.ms };
+}
+
+async function askGemini({ prompt, cwd, model, timeout_sec, allow_write = false }) {
+  const dir = resolveCwd(cwd);
+  const m = checkModel(model) || checkModel(GEMINI_MODEL);
+  const timeoutSec = clampTimeout(timeout_sec ?? DEFAULT_TIMEOUT);
+  if (allow_write === "true" || allow_write === "false") allow_write = allow_write === "true";
+  if (typeof allow_write !== "boolean") throw new Error('allow_write 必须是布尔值或字符串 "true"/"false"。');
+  if (GEMINI_IS_AGY) return askAgy({ prompt, dir, m, timeoutSec, allow_write });
+  if (allow_write) throw new Error("allow_write 仅支持 Antigravity CLI (agy)。");
+  // 非终端环境下自动进入 headless 模式,提示词从标准输入读取;默认不自动批准工具操作。
+  const args = [];
+  if (m) args.push("-m", m);
+  const r = await run(GEMINI_CMD, args, { input: prompt, cwd: dir, timeoutSec });
+  if (!r.ok && !r.stdout.trim()) throw new Error(describeFailure("Gemini", GEMINI_CMD, r));
+  let answer = r.stdout;
+  if (!r.ok) answer += "\n\n[注意] " + describeFailure("Gemini", GEMINI_CMD, r);
+  return { text: trim(answer), ms: r.ms };
+}
+
+async function copyAgyImages(dir, conversationId, started) {
+  const brain = path.join(os.homedir(), ".gemini", "antigravity-cli", "brain");
+  let session;
+  try {
+    if (conversationId != null) {
+      if (typeof conversationId !== "string" || !/^[\w-]+$/.test(conversationId)) return [];
+      session = path.join(brain, conversationId);
+      if (!(await fs.promises.lstat(session)).isDirectory()) return [];
+    } else {
+      const entries = await fs.promises.readdir(brain, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const candidate = path.join(brain, entry.name);
+        const { birthtimeMs } = await fs.promises.lstat(candidate);
+        if (birthtimeMs < started) continue;
+        if (session) return []; // 并发调用时无法仅凭时间区分会话。
+        session = candidate;
+      }
+      if (!session) return [];
+    }
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+
+  const copied = [];
+  const out = path.resolve(dir, "gemini_out");
+  // generate_image 的成品在会话根目录，子目录另含上传素材和工具缓存。
+  for (const entry of await fs.promises.readdir(session, { withFileTypes: true })) {
+    if (!entry.isFile() || !/\.(?:jpe?g|png|webp)$/i.test(entry.name)) continue;
+    const source = path.join(session, entry.name);
+    const { birthtimeMs } = await fs.promises.lstat(source);
+    if (birthtimeMs < started) continue;
+    if (!copied.length) {
+      await fs.promises.mkdir(out, { recursive: true });
+      if (!(await fs.promises.lstat(out)).isDirectory()) throw new Error("图片输出目录必须是普通目录");
+    }
+    const { name, ext } = path.parse(entry.name);
+    for (let i = 0; ; i++) {
+      const target = path.join(out, i ? `${name}_${i}${ext}` : entry.name);
+      try {
+        await fs.promises.copyFile(source, target, fs.constants.COPYFILE_EXCL);
+        copied.push(target);
+        break;
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+      }
+    }
+  }
+  return copied;
+}
+
+// Antigravity CLI: agy -p "<提示词>" --output-format json [--model <slug>]
+// agy 是原生 exe,不经过 shell 启动,提示词作为单独的参数传入,不会被 shell 解析。
+async function askAgy({ prompt, dir, m, timeoutSec, allow_write }) {
+  if (prompt.length > 24000)
+    throw new Error("提示词太长(Antigravity CLI 模式下上限约 24000 字符),请精简或分段。");
+  const args = ["-p", prompt, "--output-format", "json"];
+  if (allow_write) {
+    args.push("--mode", "accept-edits", "--settings", JSON.stringify({
+      allowNonWorkspaceAccess: false,
+      toolPermission: "request-review",
+      permissions: { deny: ["command(*)", "mcp(*)"] },
+    }));
+  }
+  if (m) args.push("--model", m);
+  const started = allow_write && Date.now();
+  const r = await run(GEMINI_CMD, args, { cwd: dir, timeoutSec, shell: false });
+  let env = null;
+  for (const line of r.stdout.split(/\r?\n/).reverse()) {
+    const t = line.trim();
+    if (!t.startsWith("{")) continue;
+    try {
+      env = JSON.parse(t);
+      break;
+    } catch {}
+  }
+  if (!env) {
+    try {
+      env = JSON.parse(r.stdout);
+    } catch {}
+  }
+  const label = "Gemini (Antigravity)";
+  let answer;
+  if (env && typeof env === "object") {
+    const resp = typeof env.response === "string" ? env.response : "";
+    if (env.error || (env.status && env.status !== "SUCCESS" && !resp.trim())) {
+      const e = typeof env.error === "string" ? env.error : JSON.stringify(env.error ?? env.status);
+      throw new Error(`${label} 返回错误(状态 ${env.status || "未知"}):${e}`.slice(0, 4000));
+    }
+    if (resp.trim()) answer = resp;
+  }
+  if (!answer && (!r.ok || !r.stdout.trim())) throw new Error(describeFailure(label, GEMINI_CMD, r));
+  const copied = allow_write ? await copyAgyImages(dir, env?.conversation_id, started) : [];
+  return { text: trim(answer || r.stdout), ms: r.ms, copied };
+}
+
+async function checkStatus() {
+  const one = async (name, cmd, shell = true) => {
+    const r = await run(cmd, ["--version"], { cwd: resolveCwd(), timeoutSec: 30, shell });
+    return r.ok
+      ? `${name}: 可用 (${cmd} ${r.stdout.trim().split(/\r?\n/)[0]})`
+      : `${name}: 不可用。${describeFailure(name, cmd, r)}`;
+  };
+  const [c, g] = await Promise.all([one("Codex (GPT)", CODEX_CMD), one(GEMINI_IS_AGY ? "Gemini (Antigravity CLI)" : "Gemini (Gemini CLI)", GEMINI_CMD, !GEMINI_IS_AGY)]);
+  const u = await one("Unity CLI", UNITY_CMD, false);
+  const proxy = process.env.HTTPS_PROXY || process.env.https_proxy || "(未设置)";
+  return [
+    `ai-bridge-core ${VERSION} / Node ${process.version} / ${process.platform}`,
+    c,
+    g,
+    u,
+    `Gemini 默认模型: ${GEMINI_MODEL || "(CLI 自己的默认)"}`,
+    `代理 HTTPS_PROXY: ${proxy}`,
+    `默认工作目录: ${DEFAULT_WORKDIR}`,
+    `默认超时: ${DEFAULT_TIMEOUT} 秒`,
+    `GPT 推理强度: 问答 ${ASK_EFFORT || "(Codex 自己的配置)"} / 出图 ${IMAGE_EFFORT}`,
+    `完全访问: ${FULL_ACCESS_ALLOWED ? "已允许" : "未允许(默认)"};白名单目录 ${FULL_ACCESS_DIRS.length} 个`,
+    "说明: --version 能运行只代表命令已安装;是否已登录要实际提问一次才知道。",
+  ].join("\n");
+}
+
+
+// ---------- 图片生成(GPT / Codex 内置 image_gen) ----------
+
+const GEN_DIR = path.join(os.homedir(), ".codex", "generated_images");
+const IMG_EXT = /\.(png|jpe?g|webp)$/i;
+const claimedImages = new Set();
+let imagesInFlight = 0;
+
+function findNewImages(sinceMs) {
+  const found = [];
+  const walk = (dir, depth) => {
+    let ents = [];
+    try {
+      ents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of ents) {
+      const f = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (depth < 3) walk(f, depth + 1);
+      } else if (IMG_EXT.test(e.name)) {
+        try {
+          const st = fs.statSync(f);
+          if (st.mtimeMs >= sinceMs - 2000) found.push({ f, t: st.mtimeMs });
+        } catch {}
+      }
+    }
+  };
+  walk(GEN_DIR, 0);
+  return found.sort((a, b) => b.t - a.t).map((x) => x.f);
+}
+
+function safeName(name) {
+  return String(name || "")
+    .replace(/\.(png|jpe?g|webp)$/i, "")
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
+    .trim()
+    .slice(0, 80);
+}
+
+function resolveOutDir(out_dir) {
+  if (typeof out_dir !== "string" || !path.isAbsolute(out_dir))
+    throw new Error("out_dir 必须是绝对路径");
+  fs.mkdirSync(out_dir, { recursive: true });
+  return out_dir;
+}
+
+async function gptImageOne(args) {
+  imagesInFlight++;
+  try {
+    return await gptImageOneInner(args);
+  } finally {
+    imagesInFlight--;
+  }
+}
+
+async function gptImageOneInner({ prompt, filename, out_dir, timeout_sec, images, reasoning_effort }) {
+  const started = Date.now();
+  const alone = imagesInFlight === 1;
+  const wrapped =
+    "$imagegen 请用内置的 image_gen 工具直接生成一张图片。不要写脚本,不要调用外部 API。\n\n" +
+    "图片要求:\n" +
+    prompt +
+    "\n\n生成后只输出一行:图片文件的完整绝对路径。如果工具不可用或失败,请原样说明原因。";
+  const refs = checkImages(images);
+  const refNote = refs.length
+    ? "\n\n已附上 " + refs.length + " 张参考图(按顺序:" + refs.map((f) => path.basename(f)).join("、") + "),请以它们为参考进行编辑或生成。"
+    : "";
+  const r = await askCodex({
+    prompt: wrapped + refNote,
+    images: refs,
+    reasoning_effort: checkEffort(reasoning_effort) || IMAGE_EFFORT,
+    timeout_sec: timeout_sec ?? 600,
+  });
+  let src = null;
+  const m =
+    r.text.match(/[A-Za-z]:\\[^\r\n"<>|?*]+?\.(?:png|jpe?g|webp)/i) ||
+    r.text.match(/\/[^\r\n"<>|?*]+?\.(?:png|jpe?g|webp)/i);
+  if (m && fs.existsSync(m[0].trim()) && !claimedImages.has(m[0].trim())) src = m[0].trim();
+  // 兜底:GPT 没报路径时按修改时间找新图。只有在没有其他图片任务并行时才这样做,否则可能拿到别的任务的图。
+  if (!src && alone && imagesInFlight === 1)
+    src = findNewImages(started).find((f) => !claimedImages.has(f)) || null;
+  if (!src) throw new Error("GPT 没有产出图片。它的回答:\n" + r.text.slice(0, 1500));
+  claimedImages.add(src);
+  const ext = path.extname(src) || ".png";
+  const base = safeName(filename) || "gpt-" + new Date(started).toISOString().replace(/[:.]/g, "-");
+  let dest = path.join(out_dir, base + ext);
+  for (let i = 2; fs.existsSync(dest); i++) dest = path.join(out_dir, `${base}-${i}${ext}`);
+  fs.copyFileSync(src, dest);
+  return { file: dest, ms: Date.now() - started };
+}
+
+async function gptImages(a) {
+  const out_dir = resolveOutDir(a.out_dir);
+  let items = Array.isArray(a.items) ? a.items : [];
+  if (a.items_file) {
+    if (typeof a.items_file !== "string" || !path.isAbsolute(a.items_file))
+      throw new Error("items_file 必须是绝对路径");
+    let arr;
+    try {
+      arr = JSON.parse(fs.readFileSync(a.items_file, "utf8").replace(/^\uFEFF/, ""));
+    } catch (e) {
+      throw new Error("读取 items_file 失败: " + (e?.message || e));
+    }
+    if (!Array.isArray(arr)) throw new Error("items_file 里必须是一个数组");
+    items = [...arr, ...items];
+  }
+  if (a.skip_existing) {
+    items = items.filter((x) => {
+      const base = safeName(x?.filename);
+      return !base || ![".png", ".jpg", ".jpeg", ".webp"].some((e) => fs.existsSync(path.join(out_dir, base + e)));
+    });
+    if (!items.length && !a.prompt) return "全部已存在,无需生成。";
+  }
+  if (a.prompt) items = [{ prompt: a.prompt, filename: a.filename }, ...items];
+  items = items.filter((x) => x && typeof x.prompt === "string" && x.prompt.trim());
+  if (!items.length) throw new Error("缺少 prompt 或 items");
+  if (items.length > 40) throw new Error("一次最多 40 张");
+  const conc = Math.min(Math.max(Number(a.concurrency) || 2, 1), 4);
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      try {
+        const it = items[i];
+        const r = await gptImageOne({
+          ...it,
+          images: it.images ?? a.images,
+          reasoning_effort: it.reasoning_effort ?? a.reasoning_effort,
+          out_dir,
+          timeout_sec: a.timeout_sec,
+        });
+        results[i] = `${i + 1}. 成功 (${(r.ms / 1000).toFixed(0)} 秒): ${r.file}`;
+      } catch (e) {
+        results[i] = `${i + 1}. 失败: ${String(e?.message || e).slice(0, 800)}`;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(conc, items.length) }, worker));
+  const ok = results.filter((x) => x.includes(". 成功")).length;
+  return `GPT 图片生成完成:${ok}/${items.length} 张成功,保存在 ${out_dir}\n` + results.join("\n");
+}
+
+// ---------- Unity CLI ----------
+
+async function unityCli(a) {
+  const args = a.args;
+  if (!Array.isArray(args) || !args.length || args.some((x) => typeof x !== "string"))
+    throw new Error('args 必须是非空的字符串数组,例如 ["status", "--format", "json"]');
+  if (args.join(" ").length > 30000) throw new Error("参数太长,请把长脚本放进 stdin 或文件里。");
+  // 只对这一次调用生效:不弹交互提示、不分页、不打印横幅;连本机编辑器不走代理
+  const saved = {};
+  const extra = {
+    UNITY_NON_INTERACTIVE: "1",
+    UNITY_NO_BANNER: "1",
+    UNITY_NO_PAGER: "1",
+    NO_PROXY: process.env.NO_PROXY || "localhost,127.0.0.1,::1",
+  };
+  for (const k of Object.keys(extra)) {
+    saved[k] = process.env[k];
+    process.env[k] = extra[k];
+  }
+  let r;
+  try {
+    const pending = run(UNITY_CMD, args, {
+      cwd: resolveCwd(a.cwd),
+      timeoutSec: clampTimeout(a.timeout_sec ?? 120),
+      shell: false,
+      input: typeof a.stdin === "string" ? a.stdin : "",
+    });
+    // run() 在启动子进程时就读取了环境变量,此时可以立刻还原
+    for (const k of Object.keys(extra)) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    r = await pending;
+  } finally {
+    for (const k of Object.keys(extra)) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+  if (r.code === null && !r.timedOut && /ENOENT/.test(r.stderr))
+    throw new Error(`找不到 Unity CLI ("${UNITY_CMD}")。请确认已安装 Unity CLI。`);
+  let out = trim(r.stdout);
+  const err = (r.stderr || "").trim();
+  const head = r.timedOut
+    ? `[超时,已终止,用时 ${Math.round(r.ms / 1000)} 秒]`
+    : `[退出码 ${r.code},用时 ${(r.ms / 1000).toFixed(1)} 秒]`;
+  if (err) out += (out ? "\n" : "") + "--- stderr ---\n" + err.slice(-6000);
+  return `${head}\n${out || "(没有输出)"}`;
+}
+
+const COMMON_PROPS = {
+  prompt: {
+    type: "string",
+    description: "发给模型的完整提示词。对方看不到 Claude 的对话,需要的背景要写全。",
+  },
+  cwd: {
+    type: "string",
+    description:
+      "可选。工作目录的绝对路径(电脑上的真实路径),模型可以读取其中的文件。不填则用一个空的临时目录。",
+  },
+  model: { type: "string", description: "可选。指定模型名,不填用该 CLI 的默认模型。" },
+  reasoning_effort: {
+    type: "string",
+    enum: ["minimal", "low", "medium", "high", "xhigh"],
+    description: "可选,只对 GPT 生效。推理强度:越低越快。不填用 Codex 自己的配置。",
+  },
+  images: {
+    type: "array",
+    items: { type: "string" },
+    description: "可选,只对 GPT 生效。附给 GPT 的本地图片绝对路径(最多 8 张),它能直接看到图。",
+  },
+  timeout_sec: {
+    type: "integer",
+    description: "可选。超时秒数(10-1800),默认 " + DEFAULT_TIMEOUT + "。",
+  },
+};
+
+const TOOLS = [
+  {
+    name: "ask_gpt",
+    description:
+      "通过本机的 Codex CLI 向 GPT 提问并返回它的最终回答。默认以沙箱运行;full_access=true 时不使用沙箱,可在本机执行命令和修改文件(用于本机建模、渲染等流程)。",
+    inputSchema: { type: "object", properties: { ...COMMON_PROPS, full_access: { type: "boolean", description: "可选,只对 GPT 生效。true = 关闭沙箱,允许 GPT 在本机运行程序、读写任意文件。默认被禁用,只有用户在连接器设置里开启了完全访问才生效。" } }, required: ["prompt"] },
+  },
+  {
+    name: "ask_gemini",
+    description:
+      "通过本机的 Gemini CLI 或 Antigravity CLI 非交互提问。使用 agy 时可选择允许在 cwd 内保存文件。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...COMMON_PROPS,
+        allow_write: { anyOf: [{ type: "boolean" }, { enum: ["true", "false"] }], default: false, description: "仅支持 agy。true 自动批准 cwd 内的文件创建和编辑，并禁止终端命令和 MCP 工具。默认沿用原启动参数。" },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "ask_both",
+    description:
+      "把同一个提示词同时发给 GPT 和 Gemini,并排返回两份回答,便于对比或合并。可用 gpt_prompt / gemini_prompt 给两边不同的提示词(用于分工)。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...COMMON_PROPS,
+        prompt: { type: "string", description: "两边共用的提示词。" },
+        gpt_prompt: { type: "string", description: "可选。只发给 GPT 的提示词,覆盖 prompt。" },
+        gemini_prompt: {
+          type: "string",
+          description: "可选。只发给 Gemini 的提示词,覆盖 prompt。",
+        },
+        model: undefined,
+      },
+    },
+  },
+  {
+    name: "gpt_image",
+    description:
+      "让 GPT 用 Codex 内置的 image_gen 生成图片并保存到 out_dir。可以一次给多张(items),并行生成。耗时较长时会先返回 job_id,再用 job_result 取结果。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        out_dir: { type: "string", description: "图片保存到的文件夹,电脑上的绝对路径。不存在会自动创建。" },
+        prompt: { type: "string", description: "单张图片的完整描述(画面内容、风格、构图、比例)。" },
+        filename: { type: "string", description: "可选。单张图片的文件名(不含扩展名)。" },
+        items_file: {
+          type: "string",
+          description: "可选。一个 JSON 文件的绝对路径,内容是和 items 同格式的数组;用于大批量任务,免得把提示词全部塞进调用参数。",
+        },
+        skip_existing: {
+          type: "boolean",
+          description: "可选。为 true 时跳过 out_dir 里已有同名文件的项(用于断点续跑)。",
+        },
+        items: {
+          type: "array",
+          description: "可选。批量生成:每项一张图。最多 40 张。",
+          items: {
+            type: "object",
+            properties: {
+              prompt: { type: "string", description: "这张图的完整描述。" },
+              filename: { type: "string", description: "可选。文件名(不含扩展名)。" },
+              images: {
+                type: "array",
+                items: { type: "string" },
+                description: "可选。这一张的参考图(本地绝对路径),覆盖外层 images。",
+              },
+            },
+            required: ["prompt"],
+          },
+        },
+        images: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选。参考图的本地绝对路径(最多 8 张),作为图片直接附给 GPT,用于改图、抠图、保持角色一致、做动画序列帧。",
+        },
+        reasoning_effort: {
+          type: "string",
+          enum: ["minimal", "low", "medium", "high", "xhigh"],
+          description: "可选。GPT 的推理强度,默认 low(出图质量由图像模型决定,推理强度越低越快)。",
+        },
+        concurrency: { type: "integer", description: "可选。同时生成几张(1-4),默认 2。" },
+        timeout_sec: { type: "integer", description: "可选。单张超时秒数,默认 600。" },
+      },
+      required: ["out_dir"],
+    },
+  },
+  {
+    name: "unity_cli",
+    description:
+      "在这台电脑上直接运行 Unity CLI(unity 命令),用来查看和操控 Unity 编辑器与项目。args 是参数数组,不含开头的 unity。解析输出时加 --format json。操控编辑器的命令(unity command ...)要带 --caller plugin --skill <技能名>;同时开着多个编辑器时加 --project-path。退出码非 0 不一定是故障,按 Unity CLI 的退出码含义判断。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        args: {
+          type: "array",
+          items: { type: "string" },
+          description: '传给 unity 的参数,每个参数一项。例如 ["status", "--format", "json"]。',
+        },
+        cwd: { type: "string", description: "可选。工作目录的绝对路径,一般填 Unity 项目目录。" },
+        stdin: { type: "string", description: "可选。写入命令标准输入的内容。" },
+        timeout_sec: { type: "integer", description: "可选。超时秒数(10-1800),默认 120。" },
+      },
+      required: ["args"],
+    },
+  },
+  {
+    name: "job_result",
+    description: "取回一个仍在运行的后台任务的结果。任务没完成时会再等一会儿,仍未完成就再次返回 job_id。",
+    inputSchema: {
+      type: "object",
+      properties: { job_id: { type: "string", description: "之前返回的 job_id。" } },
+      required: ["job_id"],
+    },
+  },
+  {
+    name: "bridge_status",
+    description: "检查连接器状态:各命令行工具是否已安装、版本、代理和默认设置。",
+    inputSchema: { type: "object", properties: {} },
+  },
+];
+delete TOOLS[2].inputSchema.properties.model;
+
+function needPrompt(p) {
+  if (typeof p !== "string" || !p.trim()) throw new Error("缺少 prompt");
+  return p;
+}
+
+async function callToolDirect(name, a = {}) {
+  switch (name) {
+    case "gpt_image":
+      return await gptImages(a);
+    case "unity_cli":
+      return await unityCli(a);
+    case "ask_gpt": {
+      const r = await askCodex({ ...a, prompt: needPrompt(a.prompt) });
+      return `${r.text}\n\n[GPT / Codex CLI,用时 ${(r.ms / 1000).toFixed(1)} 秒]`;
+    }
+    case "ask_gemini": {
+      const r = await askGemini({ ...a, prompt: needPrompt(a.prompt) });
+      const images = r.copied?.length ? "\n\n已复制图片：\n" + r.copied.join("\n") : "";
+      return `${r.text}\n\n[${GEMINI_IS_AGY ? "Antigravity CLI" : "Gemini CLI"},用时 ${(r.ms / 1000).toFixed(1)} 秒]${images}`;
+    }
+    case "ask_both": {
+      const gp = needPrompt(a.gpt_prompt || a.prompt);
+      const mp = needPrompt(a.gemini_prompt || a.prompt);
+      const base = { cwd: a.cwd, timeout_sec: a.timeout_sec };
+      const [g, m] = await Promise.allSettled([
+        askCodex({ ...base, prompt: gp, images: a.images, reasoning_effort: a.reasoning_effort }),
+        askGemini({ ...base, prompt: mp }),
+      ]);
+      const show = (label, s) =>
+        s.status === "fulfilled"
+          ? `===== ${label}(用时 ${(s.value.ms / 1000).toFixed(1)} 秒)=====\n${s.value.text}`
+          : `===== ${label}(失败)=====\n${s.reason?.message || s.reason}`;
+      if (g.status === "rejected" && m.status === "rejected")
+        throw new Error(show("GPT", g) + "\n\n" + show("Gemini", m));
+      return show("GPT", g) + "\n\n" + show("Gemini", m);
+    }
+    case "bridge_status":
+      return await checkStatus();
+    default:
+      throw new Error("未知工具: " + name);
+  }
+}
+
+
+export const INSTRUCTIONS =
+  "用 ask_gpt / ask_gemini / ask_both 让本机的 GPT 和 Gemini 参与同一任务;用 gpt_image 让 GPT 生成图片(可用 images 附参考图);用 unity_cli 直接运行本机的 Unity CLI。它们看不到当前对话,提示词要自带背景。返回 job_id 时用 job_result 取结果,不要重发任务。";
+export { TOOLS, callToolDirect, checkStatus, log };
