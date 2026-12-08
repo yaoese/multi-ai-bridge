@@ -2,16 +2,20 @@
   "manifest_version": "0.3",
   "name": "ai-bridge",
   "display_name": "AI Bridge (GPT + Gemini)",
-  "version": "2.5.0",
-  "description": "让 Claude 通过本机已登录的 Codex CLI、Antigravity CLI 和 Unity CLI，协调 GPT、Gemini 一起工作：问答、并排对比、GPT 出图、操作 Unity。",
-  "author": { "name": "multi-ai-bridge contributors" },
+  "version": "2.6.0",
+  "description": "让 Claude 通过本机已登录的 Codex CLI、Antigravity CLI 和 Unity CLI，协调 GPT、Gemini 一起工作：问答、并排对比、GPT 出图、操作 Unity、在 Google Colab 里运行代码。",
+  "author": {
+    "name": "multi-ai-bridge contributors"
+  },
   "license": "MIT",
   "server": {
     "type": "node",
     "entry_point": "server/index.js",
     "mcp_config": {
       "command": "node",
-      "args": ["${__dirname}/server/index.js"],
+      "args": [
+        "${__dirname}/server/index.js"
+      ],
       "env": {
         "AI_BRIDGE_PROXY": "${user_config.proxy}",
         "AI_BRIDGE_CODEX_CMD": "${user_config.codex_cmd}",
@@ -20,18 +24,52 @@
         "AI_BRIDGE_UNITY_CMD": "${user_config.unity_cmd}",
         "AI_BRIDGE_ALLOW_FULL_ACCESS": "${user_config.allow_full_access}",
         "AI_BRIDGE_FULL_ACCESS_DIRS": "${user_config.full_access_dirs}",
-        "AI_BRIDGE_HOME": "${user_config.core_dir}"
+        "AI_BRIDGE_HOME": "${user_config.core_dir}",
+        "AI_BRIDGE_UVX_CMD": "${user_config.uvx_cmd}"
       }
     }
   },
   "tools": [
-    { "name": "ask_gpt", "description": "通过 Codex CLI 向 GPT 提问，可附图片" },
-    { "name": "ask_gemini", "description": "通过 Antigravity CLI 或 Gemini CLI 向 Gemini 提问" },
-    { "name": "ask_both", "description": "同时向 GPT 和 Gemini 提问，并排返回" },
-    { "name": "gpt_image", "description": "让 GPT 生成图片并保存到指定文件夹，支持参考图和批量并行" },
-    { "name": "unity_cli", "description": "在本机运行 Unity CLI，查看和操控 Unity 编辑器与项目" },
-    { "name": "job_result", "description": "取回后台任务的结果" },
-    { "name": "bridge_status", "description": "检查各命令行工具是否可用" }
+    {
+      "name": "ask_gpt",
+      "description": "通过 Codex CLI 向 GPT 提问，可附图片"
+    },
+    {
+      "name": "ask_gemini",
+      "description": "通过 Antigravity CLI 或 Gemini CLI 向 Gemini 提问"
+    },
+    {
+      "name": "ask_both",
+      "description": "同时向 GPT 和 Gemini 提问，并排返回"
+    },
+    {
+      "name": "gpt_image",
+      "description": "让 GPT 生成图片并保存到指定文件夹，支持参考图和批量并行"
+    },
+    {
+      "name": "unity_cli",
+      "description": "在本机运行 Unity CLI，查看和操控 Unity 编辑器与项目"
+    },
+    {
+      "name": "colab_connect",
+      "description": "连接浏览器里的 Google Colab 笔记本"
+    },
+    {
+      "name": "colab_tools",
+      "description": "列出 Colab 笔记本工具"
+    },
+    {
+      "name": "colab_call",
+      "description": "调用 Colab 笔记本工具，例如写入并运行代码"
+    },
+    {
+      "name": "job_result",
+      "description": "取回后台任务的结果"
+    },
+    {
+      "name": "bridge_status",
+      "description": "检查各命令行工具是否可用"
+    }
   ],
   "user_config": {
     "proxy": {
@@ -69,6 +107,13 @@
       "default": "unity",
       "required": false
     },
+    "uvx_cmd": {
+      "type": "string",
+      "title": "uvx 命令（Colab 用）",
+      "description": "用于启动 Google 官方 colab-mcp。留空自动查找 ~/.local/bin/uvx。需要先安装 uv：https://docs.astral.sh/uv/",
+      "default": "",
+      "required": false
+    },
     "allow_full_access": {
       "type": "boolean",
       "title": "允许 GPT 完全访问（危险）",
@@ -91,5 +136,11 @@
       "required": false
     }
   },
-  "compatibility": { "platforms": ["win32", "darwin", "linux"] }
+  "compatibility": {
+    "platforms": [
+      "win32",
+      "darwin",
+      "linux"
+    ]
+  }
 }

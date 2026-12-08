@@ -19,7 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const VERSION = "2.5.0";
+export const VERSION = "2.6.0";
 
 // AI_BRIDGE_PROXY(扩展安装界面里填的代理)优先;没填或是未替换的占位符就忽略。
 {
@@ -32,6 +32,7 @@ export const VERSION = "2.5.0";
   for (const k of [
     "AI_BRIDGE_CODEX_CMD", "AI_BRIDGE_GEMINI_CMD", "AI_BRIDGE_GEMINI_MODEL", "AI_BRIDGE_UNITY_CMD",
     "AI_BRIDGE_WORKDIR", "AI_BRIDGE_OUTPUT_DIR", "AI_BRIDGE_ALLOW_FULL_ACCESS", "AI_BRIDGE_FULL_ACCESS_DIRS",
+    "AI_BRIDGE_UVX_CMD", "AI_BRIDGE_COLAB_SPEC",
   ]) {
     const v = (process.env[k] || "").trim();
     if (!v || v.includes("${")) delete process.env[k];
@@ -430,10 +431,212 @@ async function checkStatus() {
     `默认超时: ${DEFAULT_TIMEOUT} 秒`,
     `GPT 推理强度: 问答 ${ASK_EFFORT || "(Codex 自己的配置)"} / 出图 ${IMAGE_EFFORT}`,
     `完全访问: ${FULL_ACCESS_ALLOWED ? "已允许" : "未允许(默认)"};白名单目录 ${FULL_ACCESS_DIRS.length} 个`,
+    await colabStatusLine(),
     "说明: --version 能运行只代表命令已安装;是否已登录要实际提问一次才知道。",
   ].join("\n");
 }
 
+
+// ---------- Google Colab(官方 colab-mcp,常驻子进程) ----------
+// 通过 uvx 启动 github.com/googlecolab/colab-mcp,AI Bridge 作为它的 MCP 客户端。
+// 浏览器里的 Colab 页面连上后,它会暴露编辑和运行笔记本的工具;这里用 colab_tools / colab_call 统一转发。
+// 状态放在 globalThis 上,核心热更新时不会丢掉已建立的 Colab 连接。
+
+const COLAB_SPEC = (process.env.AI_BRIDGE_COLAB_SPEC || "").trim() || "git+https://github.com/googlecolab/colab-mcp";
+function findUvx() {
+  const v = (process.env.AI_BRIDGE_UVX_CMD || "").trim();
+  if (v && !v.includes("${")) return v;
+  const home = os.homedir();
+  const guesses = IS_WIN
+    ? [path.join(home, ".local", "bin", "uvx.exe"), path.join(home, ".cargo", "bin", "uvx.exe")]
+    : [path.join(home, ".local", "bin", "uvx"), "/opt/homebrew/bin/uvx", "/usr/local/bin/uvx"];
+  return guesses.find((g) => fs.existsSync(g)) || "uvx";
+}
+const COLAB = (globalThis.__aiBridgeColab ||= { proc: null, ready: null, pending: new Map(), nextId: 1, buf: "", stderr: "", tools: null, startedAt: 0 });
+if (!COLAB.exitHook) {
+  COLAB.exitHook = true;
+  process.once("exit", () => { try { if (COLAB.proc && COLAB.proc.exitCode === null) COLAB.proc.kill(); } catch {} });
+}
+
+function colabSend(obj) {
+  if (!COLAB.proc || COLAB.proc.exitCode !== null) throw new Error("Colab 服务器没有在运行");
+  COLAB.proc.stdin.write(JSON.stringify(obj) + "\n");
+}
+function colabRequest(method, params, timeoutSec = 60) {
+  return new Promise((resolve, reject) => {
+    const id = COLAB.nextId++;
+    const timer = setTimeout(() => {
+      COLAB.pending.delete(id);
+      reject(new Error(`Colab 请求 ${method} 超时(${timeoutSec} 秒)`));
+    }, timeoutSec * 1000);
+    COLAB.pending.set(id, { resolve, reject, timer });
+    try {
+      colabSend({ jsonrpc: "2.0", id, method, params });
+    } catch (e) {
+      clearTimeout(timer);
+      COLAB.pending.delete(id);
+      reject(e);
+    }
+  });
+}
+function colabOnLine(line) {
+  let m;
+  try { m = JSON.parse(line); } catch { return; }
+  if (m.id !== undefined && (m.result !== undefined || m.error !== undefined) && !m.method) {
+    const p = COLAB.pending.get(m.id);
+    if (!p) return;
+    COLAB.pending.delete(m.id);
+    clearTimeout(p.timer);
+    if (m.error) p.reject(new Error(`Colab: ${m.error.message || JSON.stringify(m.error)}`));
+    else p.resolve(m.result);
+  } else if (m.method && m.id !== undefined) {
+    // 服务器发来的请求:只回应 ping,其余告知不支持
+    try {
+      colabSend(m.method === "ping"
+        ? { jsonrpc: "2.0", id: m.id, result: {} }
+        : { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "not supported by ai-bridge" } });
+    } catch {}
+  } else if (m.method === "notifications/tools/list_changed") {
+    COLAB.tools = null;
+  }
+}
+function colabStop() {
+  const p = COLAB.proc;
+  COLAB.proc = null;
+  COLAB.ready = null;
+  COLAB.tools = null;
+  for (const [, x] of COLAB.pending) { clearTimeout(x.timer); x.reject(new Error("Colab 服务器已停止")); }
+  COLAB.pending.clear();
+  if (p && p.exitCode === null) killTree(p);
+}
+function colabStart() {
+  if (COLAB.proc && COLAB.proc.exitCode === null && COLAB.ready) return COLAB.ready;
+  const uvx = findUvx();
+  COLAB.buf = "";
+  COLAB.stderr = "";
+  COLAB.startedAt = Date.now();
+  const proc = spawn(uvx, [COLAB_SPEC], {
+    env: process.env, windowsHide: true, detached: !IS_WIN, stdio: ["pipe", "pipe", "pipe"],
+  });
+  COLAB.proc = proc;
+  proc.stdout.setEncoding("utf8");
+  proc.stderr.setEncoding("utf8");
+  proc.stdout.on("data", (d) => {
+    COLAB.buf += d;
+    let i;
+    while ((i = COLAB.buf.indexOf("\n")) >= 0) {
+      const line = COLAB.buf.slice(0, i).trim();
+      COLAB.buf = COLAB.buf.slice(i + 1);
+      if (line) colabOnLine(line);
+    }
+  });
+  proc.stderr.on("data", (d) => { COLAB.stderr = (COLAB.stderr + d).slice(-4000); });
+  proc.stdin.on("error", () => {});
+  const died = new Promise((_, reject) => {
+    proc.on("error", (e) => reject(new Error(`无法启动 uvx(${uvx}):${e.message}。请先安装 uv:https://docs.astral.sh/uv/`)));
+    proc.on("exit", (code) => {
+      if (COLAB.proc === proc) colabStop();
+      reject(new Error(`Colab 服务器退出(代码 ${code})。${COLAB.stderr.trim().slice(-1500)}`));
+    });
+  });
+  died.catch(() => {});
+  // 首次启动要下载并安装依赖,给足时间
+  COLAB.ready = Promise.race([
+    died,
+    colabRequest("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "ai-bridge", version: VERSION },
+    }, 300).then((r) => {
+      colabSend({ jsonrpc: "2.0", method: "notifications/initialized" });
+      return r;
+    }),
+  ]).catch((e) => { colabStop(); throw e; });
+  return COLAB.ready;
+}
+async function colabListTools(force = false) {
+  await colabStart();
+  if (!COLAB.tools || force) {
+    const r = await colabRequest("tools/list", {}, 60);
+    COLAB.tools = r.tools || [];
+  }
+  return COLAB.tools;
+}
+const COLAB_CONNECT_TOOL = "open_colab_browser_connection";
+function colabNotebookTools(tools) {
+  return tools.filter((t) => t.name !== COLAB_CONNECT_TOOL);
+}
+function colabFormat(result) {
+  const out = [];
+  for (const c of result?.content || []) {
+    if (c.type === "text") out.push(c.text);
+    else if (c.type === "image" && c.data) {
+      fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+      const ext = (c.mimeType || "image/png").split("/")[1]?.replace("jpeg", "jpg") || "png";
+      const f = path.join(OUTPUT_DIR, `colab_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`);
+      fs.writeFileSync(f, Buffer.from(c.data, "base64"));
+      out.push(`[图片已保存] ${f}`);
+    } else if (c.type === "resource") out.push(c.resource?.text || JSON.stringify(c.resource));
+    else out.push(JSON.stringify(c));
+  }
+  if (!out.length && result?.structuredContent !== undefined) out.push(JSON.stringify(result.structuredContent, null, 2));
+  return trim(out.join("\n") || "(无输出)") + (result?.isError ? "\n\n[Colab 工具返回了错误]" : "");
+}
+function colabToolSummary(tools) {
+  return tools.map((t) => {
+    const props = t.inputSchema?.properties || {};
+    const req = new Set(t.inputSchema?.required || []);
+    const params = Object.keys(props).map((k) => `${k}${req.has(k) ? "" : "?"}: ${props[k].type || "any"}`).join(", ");
+    return `- ${t.name}(${params})\n  ${(t.description || "").replace(/\s+/g, " ").slice(0, 300)}`;
+  }).join("\n");
+}
+async function colabConnect(a = {}) {
+  if (a.restart) colabStop();
+  await colabStart();
+  let tools = await colabListTools(true);
+  const already = colabNotebookTools(tools).length > 0;
+  if (!already) {
+    if (!tools.some((t) => t.name === COLAB_CONNECT_TOOL)) {
+      return `Colab 服务器已启动,但没有提供连接工具。返回的工具:\n${colabToolSummary(tools) || "(无)"}`;
+    }
+    const r = await colabRequest("tools/call", { name: COLAB_CONNECT_TOOL, arguments: {} }, 120);
+    const ok = /true/i.test(JSON.stringify(r?.structuredContent ?? r?.content ?? ""));
+    tools = await colabListTools(true);
+    if (!ok && !colabNotebookTools(tools).length) {
+      return "已在浏览器打开 Colab 连接页面,但 60 秒内没有连上。请在打开的 Colab 页面里确认连接(必要时登录 Google 账号),然后再调用一次 colab_connect。";
+    }
+  }
+  return `Colab 已连接。可用工具:\n${colabToolSummary(colabNotebookTools(tools))}`;
+}
+async function colabCall(a = {}) {
+  const name = String(a.tool || "").trim();
+  if (!name) throw new Error("缺少 tool(要调用的 Colab 工具名,先用 colab_tools 查看)");
+  let args = a.arguments ?? {};
+  if (typeof args === "string") {
+    try { args = JSON.parse(args); } catch { throw new Error("arguments 不是有效的 JSON"); }
+  }
+  const tools = await colabListTools();
+  if (!tools.some((t) => t.name === name)) {
+    const fresh = await colabListTools(true);
+    if (!fresh.some((t) => t.name === name)) {
+      const nb = colabNotebookTools(fresh);
+      throw new Error(nb.length
+        ? `Colab 没有工具 ${name}。可用:${nb.map((t) => t.name).join(", ")}`
+        : "Colab 还没连接到浏览器。先调用 colab_connect。");
+    }
+  }
+  const r = await colabRequest("tools/call", { name, arguments: args }, clampTimeout(Number(a.timeout_sec) || 600));
+  return colabFormat(r);
+}
+async function colabStatusLine() {
+  const uvx = findUvx();
+  if (!COLAB.proc) {
+    const r = await run(uvx, ["--version"], { cwd: resolveCwd(), timeoutSec: 20, shell: false });
+    return r.ok ? `Colab: 未启动(uvx 可用:${r.stdout.trim()};调用 colab_connect 时启动)` : `Colab: uvx 不可用(${uvx}),需要先安装 uv`;
+  }
+  const nb = COLAB.tools ? colabNotebookTools(COLAB.tools).length : 0;
+  return `Colab: 服务器运行中;${nb ? `已连接浏览器,${nb} 个笔记本工具` : "尚未连接浏览器"}`;
+}
 
 // ---------- 图片生成(GPT / Codex 内置 image_gen) ----------
 
@@ -774,6 +977,34 @@ const TOOLS = [
     },
   },
   {
+    name: "colab_connect",
+    description:
+      "连接 Google Colab(官方 colab-mcp):在本机启动 Colab MCP 服务器,并在用户浏览器里打开一个 Colab 笔记本页面等待连接(最多约 60 秒)。连上后返回可用的笔记本工具列表(添加/编辑单元格、运行代码等),之后用 colab_call 调用。适合需要 GPU、大内存或 Python 环境的计算任务。首次启动要下载依赖,可能较慢。",
+    inputSchema: {
+      type: "object",
+      properties: { restart: { type: "boolean", description: "可选。true = 先停掉现有的 Colab 服务器再重新连接。" } },
+    },
+  },
+  {
+    name: "colab_tools",
+    description: "列出已连接的 Colab 笔记本工具及参数。没连接时先用 colab_connect。",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "colab_call",
+    description:
+      "调用一个 Colab 笔记本工具(工具名和参数见 colab_connect / colab_tools 的返回),例如添加并运行代码单元格。返回文字结果;图片会保存到本机并返回路径。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tool: { type: "string", description: "Colab 工具名。" },
+        arguments: { type: "object", description: "传给该工具的参数对象。" },
+        timeout_sec: { type: "integer", description: "可选。超时秒数,默认 600。" },
+      },
+      required: ["tool"],
+    },
+  },
+  {
     name: "bridge_status",
     description: "检查连接器状态:各命令行工具是否已安装、版本、代理和默认设置。",
     inputSchema: { type: "object", properties: {} },
@@ -817,6 +1048,14 @@ async function callToolDirect(name, a = {}) {
         throw new Error(show("GPT", g) + "\n\n" + show("Gemini", m));
       return show("GPT", g) + "\n\n" + show("Gemini", m);
     }
+    case "colab_connect":
+      return await colabConnect(a);
+    case "colab_tools": {
+      const t = colabNotebookTools(await colabListTools(true));
+      return t.length ? colabToolSummary(t) : "Colab 还没连接到浏览器。先调用 colab_connect。";
+    }
+    case "colab_call":
+      return await colabCall(a);
     case "bridge_status":
       return await checkStatus();
     default:
@@ -826,5 +1065,5 @@ async function callToolDirect(name, a = {}) {
 
 
 export const INSTRUCTIONS =
-  "用 ask_gpt / ask_gemini / ask_both 让本机的 GPT 和 Gemini 参与同一任务;用 gpt_image 让 GPT 生成图片(可用 images 附参考图);用 unity_cli 直接运行本机的 Unity CLI。它们看不到当前对话,提示词要自带背景。返回 job_id 时用 job_result 取结果,不要重发任务。";
+  "用 ask_gpt / ask_gemini / ask_both 让本机的 GPT 和 Gemini 参与同一任务;用 gpt_image 让 GPT 生成图片(可用 images 附参考图);用 unity_cli 直接运行本机的 Unity CLI;需要 GPU 或 Python 计算时用 colab_connect 连接用户浏览器里的 Google Colab,再用 colab_call 写入和运行代码(GPT/Gemini 写的代码也可以这样交给 Colab 运行)。它们看不到当前对话,提示词要自带背景。返回 job_id 时用 job_result 取结果,不要重发任务。";
 export { TOOLS, callToolDirect, checkStatus, log };

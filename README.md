@@ -1,6 +1,6 @@
 # Multi-AI Bridge
 
-让 Claude 桌面版在你自己的电脑上指挥 **GPT** 和 **Gemini** 一起干活：问答、两方并排对比、GPT 出图、操作 Unity。
+让 Claude 桌面版在你自己的电脑上指挥 **GPT** 和 **Gemini** 一起干活：问答、两方并排对比、GPT 出图、操作 Unity，还能借用 **Google Colab** 的 GPU 运行代码。
 
 它是一个本地 MCP 连接器（`.mcpb` 扩展）。它不调用任何付费 API，而是借用你电脑上已经登录好的命令行工具，用的是你各个订阅套餐里已有的额度：
 
@@ -9,6 +9,7 @@
 | [Codex CLI](https://github.com/openai/codex) | GPT（问答、看图、出图） | ChatGPT 账号（Plus / Pro 等） |
 | [Antigravity CLI](https://antigravity.google/docs/cli)（`agy`） | Gemini | Google 账号 |
 | [Unity CLI](https://unity.com)（`unity`，可选） | Unity 编辑器和项目 | Unity 账号 |
+| [uv](https://docs.astral.sh/uv/)（`uvx`，可选） | 启动 Google 官方 [colab-mcp](https://github.com/googlecolab/colab-mcp)，连接浏览器里的 Colab | Google 账号 |
 
 仓库里还附带三个技能（skill），教 AI 怎么分工：
 
@@ -27,6 +28,9 @@
 | `ask_both` | 同一个问题同时问两边，并排返回 |
 | `gpt_image` | 让 GPT 出图并保存到指定文件夹，支持参考图、批量并发（最多 40 张）、断点续跑 |
 | `unity_cli` | 运行 Unity CLI |
+| `colab_connect` | 启动 colab-mcp，在浏览器里打开 Colab 并等待连接（连接会一直保持，核心热更新也不断开） |
+| `colab_tools` | 列出 Colab 笔记本工具（添加、编辑、运行单元格等） |
+| `colab_call` | 调用某个 Colab 笔记本工具；图片结果会保存到本机 |
 | `job_result` | 取回长任务的结果（超过约 55 秒的任务会先返回 `job_id`） |
 | `bridge_status` | 检查各个命令行工具是否可用 |
 
@@ -84,13 +88,29 @@ macOS / Linux：
 curl -fsSL https://unity.com/install.sh | bash
 ```
 
-### 5. 装连接器
+### 5. （可选）装 uv，用于 Google Colab
+
+Windows（PowerShell）：
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+macOS / Linux：
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+还需要 git。用的时候让 Claude 调用 `colab_connect`，它会在浏览器里打开一个 Colab 笔记本，连上后就能写入和运行代码。GPT 和 Gemini 写的代码，可以由 Claude 交给 Colab 运行。
+
+### 6. 装连接器
 
 1. 到 [Releases](../../releases) 下载 `ai-bridge.mcpb`（或者自己打包，见下文）。
 2. 打开 Claude 桌面版：**设置 → 扩展 → 高级设置 → 安装扩展**，选这个文件。
 3. 安装后打开一个新对话，让 Claude 调用 `bridge_status`，确认 GPT、Gemini 都显示可用。
 
-### 6. 装技能
+### 7. 装技能
 
 - **Claude**：把 `skills/` 下的文件夹打包成 zip，在 Claude 设置的技能页面上传；或者直接把 SKILL.md 内容发给 Claude，让它帮你保存成技能。
 - **Codex**：复制到 `~/.agents/skills/`。
@@ -103,7 +123,7 @@ curl -fsSL https://unity.com/install.sh | bash
 | 设置 | 说明 |
 |---|---|
 | 代理地址 | 需要代理才能访问 OpenAI / Google 时填，例如 `http://127.0.0.1:7890` |
-| Codex 命令 / Gemini 命令 / Unity 命令 | 命令名或完整路径。找不到命令时填完整路径 |
+| Codex 命令 / Gemini 命令 / Unity 命令 / uvx 命令 | 命令名或完整路径。找不到命令时填完整路径 |
 | Gemini 默认模型 | 留空用 agy 的默认模型 |
 | 允许完全访问 | **危险，默认关闭**。见下方安全说明 |
 | 完全访问目录 | 只在这些目录里自动关闭 GPT 的沙箱（多个目录用 `;` 分隔，macOS/Linux 用 `:`） |
@@ -156,7 +176,7 @@ MIT。游戏制作技能改编自 Mr. Mak Workspace 的技能包（MIT），见 
 
 **Multi-AI Bridge** is a local MCP extension (`.mcpb`) for Claude Desktop that lets Claude coordinate **GPT** (via the Codex CLI) and **Gemini** (via the Antigravity CLI, `agy`) on your own machine, plus drive Unity through the Unity CLI. It uses the CLIs you've already signed into, so calls come out of your existing subscriptions rather than pay-per-use APIs.
 
-Tools: `ask_gpt`, `ask_gemini`, `ask_both`, `gpt_image` (batch image generation with reference images), `unity_cli`, `job_result` (long tasks return a job id after ~55 s), `bridge_status`.
+Tools: `ask_gpt`, `ask_gemini`, `ask_both`, `gpt_image` (batch image generation with reference images), `unity_cli`, `colab_connect` / `colab_tools` / `colab_call` (drives a Colab notebook in your browser through Google's official colab-mcp, launched with `uvx`), `job_result` (long tasks return a job id after ~55 s), `bridge_status`.
 
 **Setup:** install Node.js → `npm install -g @openai/codex && codex login` → install `agy` (`curl -fsSL https://antigravity.google/cli/install.sh | bash` or the PowerShell script) and sign in → install `ai-bridge.mcpb` from Releases via Claude Desktop → Settings → Extensions → Advanced → Install extension. On macOS, if a command isn't found, put its full path (`which codex`) in the extension settings.
 

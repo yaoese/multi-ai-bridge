@@ -11,7 +11,7 @@ description: 开始任何工作任务时使用：按 GPT、Gemini 和 Claude 各
 
 ## 开始工作前
 
-1. 确认当前对话里有这个连接器的工具：名称里带 `AI_Bridge` 或 `ai-bridge`，包括 `ask_gpt`、`ask_gemini`、`ask_both`、`gpt_image`、`unity_cli`、`job_result`、`bridge_status`。没有就如实告诉用户，用你自己能用的工具继续。
+1. 确认当前对话里有这个连接器的工具：名称里带 `AI_Bridge` 或 `ai-bridge`，包括 `ask_gpt`、`ask_gemini`、`ask_both`、`gpt_image`、`unity_cli`、`colab_connect`、`colab_tools`、`colab_call`、`job_result`、`bridge_status`。没有就如实告诉用户，用你自己能用的工具继续。
 2. 拿不准连接器是否正常时，先调用 `bridge_status`。
 
 ## 分工原则
@@ -23,6 +23,7 @@ description: 开始任何工作任务时使用：按 GPT、Gemini 和 Claude 各
 | 重要决定的第二意见 | GPT 和 Gemini 各问一遍（`ask_both`） | 三方意见不一致的地方需要多想 |
 | 需要另一个模型特长的专项任务 | 按任务临时决定 | 说明用了谁、为什么 |
 | Unity 项目操作 | `unity_cli` | 走 Unity 官方 CLI，不手改场景 YAML |
+| 需要 GPU、大内存或 Python 环境的计算 | Google Colab（`colab_connect` → `colab_call`） | 本机跑不动或没有环境时，借用浏览器里的 Colab |
 
 目标是把三方能力用到极致，同时不浪费额度。具体怎么安排由你决定。
 
@@ -53,6 +54,14 @@ description: 开始任何工作任务时使用：按 GPT、Gemini 和 Claude 各
 - **失败如实说明。** 调用失败或连接器不可用时直说，不假装已经调用。
 - **保存位置要确认。** 生成图片要指定保存文件夹：用用户已指定的项目目录；不知道就先问，不自己另选。
 - **完全访问要谨慎。** `ask_gpt` 的 `full_access` 会让 Codex 不经沙箱直接读写电脑，只有用户在连接器设置里开启后才可用，并且只在用户明确要求时使用。
+
+## Google Colab
+
+- 先调用 `colab_connect`。它会在用户浏览器里打开一个 Colab 页面；如果 60 秒内没连上，请用户在页面里确认连接后再调一次。
+- 连上后用 `colab_tools` 查看可用工具，再用 `colab_call` 添加并运行单元格。工具名以返回的为准，不要猜。
+- GPT 和 Gemini 不能直接操作 Colab。需要它们写的代码在 Colab 运行时，由你把代码交给 `colab_call`，再把结果转给它们。
+- Colab 的免费 GPU 有额度限制；需要付费的 Colab 计算单元或套餐，先问用户。
+- 不要在 Colab 单元格里写入用户的密码、密钥。
 
 ## 长任务
 
