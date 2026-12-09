@@ -19,7 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const VERSION = "2.6.0";
+export const VERSION = "2.7.0";
 
 // AI_BRIDGE_PROXY(扩展安装界面里填的代理)优先;没填或是未替换的占位符就忽略。
 {
@@ -32,7 +32,7 @@ export const VERSION = "2.6.0";
   for (const k of [
     "AI_BRIDGE_CODEX_CMD", "AI_BRIDGE_GEMINI_CMD", "AI_BRIDGE_GEMINI_MODEL", "AI_BRIDGE_UNITY_CMD",
     "AI_BRIDGE_WORKDIR", "AI_BRIDGE_OUTPUT_DIR", "AI_BRIDGE_ALLOW_FULL_ACCESS", "AI_BRIDGE_FULL_ACCESS_DIRS",
-    "AI_BRIDGE_UVX_CMD", "AI_BRIDGE_COLAB_SPEC",
+    "AI_BRIDGE_UVX_CMD", "AI_BRIDGE_COLAB_SPEC", "AI_BRIDGE_CLAUDE_CMD", "AI_BRIDGE_CALLER",
   ]) {
     const v = (process.env[k] || "").trim();
     if (!v || v.includes("${")) delete process.env[k];
@@ -40,6 +40,15 @@ export const VERSION = "2.6.0";
   }
 }
 const IS_WIN = process.platform === "win32";
+
+// ---------- 谁在调用 AI Bridge ----------
+// AI_BRIDGE_CALLER:由 Codex(gpt)或 Antigravity(gemini)把 AI Bridge 当作自己的 MCP 服务器加载时设置;
+// Claude 桌面版的扩展不设置(视为 claude)。
+// AI_BRIDGE_PARENT=1:说明当前进程是被 AI Bridge 自己启动的 CLI 再加载的,此时不开放任何提问工具,防止互相调用死循环。
+const CALLER = (/^(gpt|gemini|claude)$/i.exec(process.env.AI_BRIDGE_CALLER || "")?.[0] || "claude").toLowerCase();
+globalThis.__aiBridgeNested ??= process.env.AI_BRIDGE_PARENT === "1";
+const NESTED = globalThis.__aiBridgeNested;
+process.env.AI_BRIDGE_PARENT = "1"; // 之后由本进程启动的 codex / agy / claude 都会继承它
 
 // 从桌面应用(尤其是 macOS)启动时,PATH 往往不含终端里装的命令所在目录,这里补上常见位置。
 {
@@ -260,6 +269,7 @@ async function askCodex({ prompt, cwd, model, timeout_sec, reasoning_effort, ima
   // exec = 非交互模式(默认只读沙箱);"-" 表示提示词从标准输入读取;
   // -o 把最终回答单独写到文件,避免混入过程日志。
   const args = ["exec", "--skip-git-repo-check", "-o", quote(outFile)];
+  if (codexHasAiBridge()) args.push("-c", "mcp_servers.ai-bridge.enabled=false"); // 被调用的 GPT 不再加载 AI Bridge,防止循环
   if (m) args.push("-m", m);
   const eff = checkEffort(reasoning_effort) || ASK_EFFORT;
   if (eff) args.push("-c", "model_reasoning_effort=" + eff);
@@ -384,8 +394,12 @@ async function askAgy({ prompt, dir, m, timeoutSec, allow_write, colab }) {
     // 只放行 Colab MCP 的工具(Antigravity 的 mcp_config.json 里名为 colab-mcp 的服务器),终端命令仍禁止
     args.push("--settings", JSON.stringify({
       toolPermission: "request-review",
-      permissions: { allow: ["mcp(colab-mcp/*)"], deny: ["command(*)"] },
+      permissions: { allow: ["mcp(colab-mcp/*)"], deny: ["command(*)", "mcp(ai-bridge/*)"] },
     }));
+  }
+  if (!allow_write && !colab) {
+    // 被调用的 Gemini 不能再通过 AI Bridge 调用别人,防止循环
+    args.push("--settings", JSON.stringify({ permissions: { deny: ["mcp(ai-bridge/*)"] } }));
   }
   if (m) args.push("--model", m);
   const started = allow_write && Date.now();
@@ -441,6 +455,8 @@ async function checkStatus() {
     `GPT 推理强度: 问答 ${ASK_EFFORT || "(Codex 自己的配置)"} / 出图 ${IMAGE_EFFORT}`,
     `完全访问: ${FULL_ACCESS_ALLOWED ? "已允许" : "未允许(默认)"};白名单目录 ${FULL_ACCESS_DIRS.length} 个`,
     await colabStatusLine(),
+    `调用方: ${CALLER}${NESTED ? "(嵌套调用,只开放状态检查)" : ""};开放的工具: ${VISIBLE_TOOLS.map((t) => t.name).join(", ")}`,
+    fs.existsSync(findClaude()) || findClaude() !== "claude" ? `Claude Code: ${findClaude()}` : "Claude Code: 未找到(ask_claude 需要先安装 claude 命令行)",
     "说明: --version 能运行只代表命令已安装;是否已登录要实际提问一次才知道。",
   ].join("\n");
 }
@@ -645,6 +661,47 @@ async function colabStatusLine() {
   }
   const nb = COLAB.tools ? colabNotebookTools(COLAB.tools).length : 0;
   return `Colab: 服务器运行中;${nb ? `已连接浏览器,${nb} 个笔记本工具` : "尚未连接浏览器"}`;
+}
+
+// Codex 的 config.toml 里注册了 ai-bridge 时,嵌套调用要把它关掉(没注册时不能加这个覆盖项,否则配置不完整)
+function codexHasAiBridge() {
+  try {
+    const home = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+    return /^\s*\[mcp_servers\.(ai-bridge|"ai-bridge")\]/m.test(fs.readFileSync(path.join(home, "config.toml"), "utf8"));
+  } catch {
+    return false;
+  }
+}
+// ---------- Claude(Claude Code CLI) ----------
+// GPT 和 Gemini 通过这个工具联系 Claude。Claude 桌面版本身没有可供程序调用的接口,
+// 所以走 Claude Code 命令行(claude -p),用的是用户 Claude 订阅里的额度。
+function findClaude() {
+  const v = (process.env.AI_BRIDGE_CLAUDE_CMD || "").trim();
+  if (v) return v;
+  const home = os.homedir();
+  const guesses = IS_WIN
+    ? [path.join(home, ".local", "bin", "claude.exe"), path.join(process.env.APPDATA || "", "npm", "claude.cmd")]
+    : [path.join(home, ".local", "bin", "claude"), path.join(home, ".npm-global", "bin", "claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude"];
+  return guesses.find((g) => g && fs.existsSync(g)) || "claude";
+}
+async function askClaude({ prompt, cwd, model, timeout_sec }) {
+  const cmd = findClaude();
+  const args = ["-p", "--output-format", "json"];
+  const m = checkModel(model);
+  if (m) args.push("--model", m);
+  const useShell = /\.cmd$/i.test(cmd);
+  const r = await run(cmd, args, { input: prompt, cwd: resolveCwd(cwd), timeoutSec: clampTimeout(timeout_sec ?? DEFAULT_TIMEOUT), shell: useShell });
+  let env = null;
+  try { env = JSON.parse(r.stdout.trim().split(/\r?\n/).filter((l) => l.trim().startsWith("{")).pop() || ""); } catch {}
+  if (env && typeof env.result === "string" && !env.is_error) return { text: trim(env.result), ms: r.ms };
+  if (env && env.is_error) throw new Error(`Claude 返回错误:${env.result || env.subtype || JSON.stringify(env).slice(0, 1000)}`);
+  if (!r.ok || !r.stdout.trim()) {
+    const msg = describeFailure("Claude Code", cmd, r);
+    throw new Error(/找不到命令|not found|not recognized|ENOENT/i.test(msg)
+      ? "没有找到 Claude Code 命令行(claude)。请让用户安装并登录:Windows 运行 irm https://claude.ai/install.ps1 | iex,然后运行一次 claude 登录。"
+      : msg);
+  }
+  return { text: trim(r.stdout), ms: r.ms };
 }
 
 // ---------- 图片生成(GPT / Codex 内置 image_gen) ----------
@@ -868,7 +925,7 @@ const COMMON_PROPS = {
   },
 };
 
-const TOOLS = [
+const ALL_TOOLS = [
   {
     name: "ask_gpt",
     description:
@@ -990,6 +1047,21 @@ const TOOLS = [
     },
   },
   {
+    name: "ask_claude",
+    description:
+      "通过本机的 Claude Code 命令行(claude -p)向 Claude 提问并返回回答,用来和 Claude 讨论问题、请它审阅方案或代码。Claude 看不到你的对话,背景要写全。用的是用户 Claude 订阅的额度。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "发给 Claude 的完整提示词,包含所需背景。" },
+        cwd: { type: "string", description: "可选。工作目录绝对路径,Claude 可以读取其中的文件。" },
+        model: { type: "string", description: "可选。模型名,例如 opus 或 sonnet;不填用 Claude Code 默认。" },
+        timeout_sec: { type: "integer", description: "可选。超时秒数(10-1800),默认 240。" },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
     name: "colab_connect",
     description:
       "连接 Google Colab(官方 colab-mcp):在本机启动 Colab MCP 服务器,并在用户浏览器里打开一个 Colab 笔记本页面等待连接(最多约 60 秒)。连上后返回可用的笔记本工具列表(添加/编辑单元格、运行代码等),之后用 colab_call 调用。适合需要 GPU、大内存或 Python 环境的计算任务。首次启动要下载依赖,可能较慢。",
@@ -1023,7 +1095,7 @@ const TOOLS = [
     inputSchema: { type: "object", properties: {} },
   },
 ];
-delete TOOLS[2].inputSchema.properties.model;
+delete ALL_TOOLS.find((t) => t.name === "ask_both").inputSchema.properties.model;
 
 function needPrompt(p) {
   if (typeof p !== "string" || !p.trim()) throw new Error("缺少 prompt");
@@ -1061,6 +1133,10 @@ async function callToolDirect(name, a = {}) {
         throw new Error(show("GPT", g) + "\n\n" + show("Gemini", m));
       return show("GPT", g) + "\n\n" + show("Gemini", m);
     }
+    case "ask_claude": {
+      const r = await askClaude({ ...a, prompt: needPrompt(a.prompt) });
+      return `${r.text}\n\n[Claude / Claude Code CLI,用时 ${(r.ms / 1000).toFixed(1)} 秒]`;
+    }
     case "colab_connect":
       return await colabConnect(a);
     case "colab_tools": {
@@ -1079,4 +1155,18 @@ async function callToolDirect(name, a = {}) {
 
 export const INSTRUCTIONS =
   "用 ask_gpt / ask_gemini / ask_both 让本机的 GPT 和 Gemini 参与同一任务;用 gpt_image 让 GPT 生成图片(可用 images 附参考图);用 unity_cli 直接运行本机的 Unity CLI;需要 GPU 或 Python 计算时用 colab_connect 连接用户浏览器里的 Google Colab,再用 colab_call 写入和运行代码(GPT/Gemini 写的代码也可以这样交给 Colab 运行)。它们看不到当前对话,提示词要自带背景。返回 job_id 时用 job_result 取结果,不要重发任务。";
-export { TOOLS, callToolDirect, checkStatus, log };
+// 按调用方过滤工具:不给调用方开放"问自己"的工具;被 AI Bridge 嵌套启动时只开放状态检查。
+const HIDE = {
+  claude: ["ask_claude"],
+  gpt: ["ask_gpt", "ask_both", "gpt_image"],
+  gemini: ["ask_gemini", "ask_both"],
+}[CALLER] || [];
+const VISIBLE_TOOLS = NESTED
+  ? ALL_TOOLS.filter((t) => t.name === "bridge_status")
+  : ALL_TOOLS.filter((t) => !HIDE.includes(t.name));
+const VISIBLE_NAMES = new Set(VISIBLE_TOOLS.map((t) => t.name));
+async function callVisible(name, a) {
+  if (!VISIBLE_NAMES.has(name)) throw new Error(NESTED ? "被嵌套调用时不开放此工具(防止循环)" : "当前调用方不开放此工具: " + name);
+  return callToolDirect(name, a);
+}
+export { VISIBLE_TOOLS as TOOLS, callVisible as callToolDirect, checkStatus, log };

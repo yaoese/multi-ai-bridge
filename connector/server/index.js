@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SHELL_VERSION = "2.5.0";
+const SHELL_VERSION = "2.7.0";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_MS = Math.min(Math.max(Number(process.env.AI_BRIDGE_WAIT_SEC) || 55, 5), 600) * 1000;
 const JOB_KEEP_MS = 60 * 60 * 1000;
@@ -35,6 +35,9 @@ function findCore() {
     }
     log(`AI_BRIDGE_HOME=${home} 里没有找到核心文件,改用安装包自带的版本`);
   }
+  // 独立运行时(例如给 Codex / Antigravity 当 MCP 服务器),核心文件和本文件放在同一个文件夹
+  const side = path.join(HERE, "ai-bridge-core.mjs");
+  if (fs.existsSync(side)) return { file: side, external: true };
   return { file: path.join(HERE, "core.mjs"), external: false };
 }
 

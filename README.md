@@ -11,9 +11,10 @@
 | [Unity CLI](https://unity.com)（`unity`，可选） | Unity 编辑器和项目 | Unity 账号 |
 | [uv](https://docs.astral.sh/uv/)（`uvx`，可选） | 启动 Google 官方 [colab-mcp](https://github.com/googlecolab/colab-mcp)，连接浏览器里的 Colab | Google 账号 |
 
-仓库里还附带三个技能（skill），教 AI 怎么分工：
+仓库里还附带四个技能（skill），教 AI 怎么分工：
 
 - `multi-ai-work-routing`：Claude 什么时候自己做、什么时候问 GPT 或 Gemini、怎么不浪费额度。
+- `ai-bridge-collab`：装给 Codex 和 Antigravity，让 GPT、Gemini 知道可以通过 AI Bridge 联系 Claude 和对方。
 - `game-character-sheet`：从一张角色图出 3D 建模用的正面设定图和部件拆分图。
 - `game-asset-production`：把特效、界面、动画、音效、关卡接进游戏并在实机里验收。
 
@@ -27,6 +28,7 @@
 | `ask_gemini` | 通过 Antigravity CLI 问 Gemini；`colab: true` 时 Gemini 可以直接操作 Google Colab |
 | `ask_both` | 同一个问题同时问两边，并排返回 |
 | `gpt_image` | 让 GPT 出图并保存到指定文件夹，支持参考图、批量并发（最多 40 张）、断点续跑 |
+| `ask_claude` | 通过 Claude Code 命令行问 Claude（给 GPT、Gemini 用；需要安装 Claude Code） |
 | `unity_cli` | 运行 Unity CLI |
 | `colab_connect` | 启动 colab-mcp，在浏览器里打开 Colab 并等待连接（连接会一直保持，核心热更新也不断开） |
 | `colab_tools` | 列出 Colab 笔记本工具（添加、编辑、运行单元格等） |
@@ -132,6 +134,41 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 - **Claude**：把 `skills/` 下的文件夹打包成 zip，在 Claude 设置的技能页面上传；或者直接把 SKILL.md 内容发给 Claude，让它帮你保存成技能。
 - **Codex**：复制到 `~/.agents/skills/`。
 - **Antigravity**：复制到 `~/.gemini/config/skills/`。
+
+## 让 GPT 和 Gemini 也能用（三方互通）
+
+AI Bridge 也可以注册成 Codex 和 Antigravity 自己的 MCP 服务器，这样你在 GPT 或 Gemini 的会话里，也能让它们通过 AI Bridge 去问 Claude 或对方。
+
+1. 把 `connector/server/index.js` 复制成 `ai-bridge-server.mjs`，和 `core.mjs`（改名为 `ai-bridge-core.mjs`）放在同一个文件夹，例如 `E:\ai-bridge\`。
+2. 想让它们联系 Claude，需要装 Claude Code 命令行并登录（用你的 Claude 订阅额度）：Windows 运行 `irm https://claude.ai/install.ps1 | iex`，macOS/Linux 运行 `curl -fsSL https://claude.ai/install.sh | bash`，然后运行一次 `claude` 登录。
+3. **Codex**：在 `~/.codex/config.toml` 末尾加：
+
+   ```toml
+   [mcp_servers.ai-bridge]
+   command = "node"
+   args = ['E:\ai-bridge\ai-bridge-server.mjs']
+   env_vars = ["AI_BRIDGE_PARENT"]
+   tool_timeout_sec = 1800
+
+   [mcp_servers.ai-bridge.env]
+   AI_BRIDGE_CALLER = "gpt"
+   AI_BRIDGE_GEMINI_CMD = "agy"
+   ```
+
+4. **Antigravity**：在 `~/.gemini/config/mcp_config.json` 的 `mcpServers` 里加：
+
+   ```json
+   "ai-bridge": {
+     "command": "node",
+     "args": ["E:\\ai-bridge\\ai-bridge-server.mjs"],
+     "env": { "AI_BRIDGE_CALLER": "gemini" },
+     "timeoutSeconds": 1800
+   }
+   ```
+
+5. 把 `skills/ai-bridge-collab` 复制到 `~/.agents/skills/`（Codex）和 `~/.gemini/config/skills/`（Antigravity），它们就知道什么时候、怎么用。
+
+`AI_BRIDGE_CALLER` 决定开放哪些工具：GPT 看不到 `ask_gpt`，Gemini 看不到 `ask_gemini`，Claude 桌面版看不到 `ask_claude`。被 AI Bridge 调起的 AI 再加载 AI Bridge 时只开放状态检查，并且 AI Bridge 调用 Codex、Antigravity 时会关掉它们身上的 ai-bridge，所以不会互相调用陷入死循环。
 
 ## 设置项
 
