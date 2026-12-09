@@ -295,13 +295,16 @@ async function askCodex({ prompt, cwd, model, timeout_sec, reasoning_effort, ima
   return { text: trim(answer), ms: r.ms };
 }
 
-async function askGemini({ prompt, cwd, model, timeout_sec, allow_write = false }) {
+async function askGemini({ prompt, cwd, model, timeout_sec, allow_write = false, colab = false }) {
   const dir = resolveCwd(cwd);
   const m = checkModel(model) || checkModel(GEMINI_MODEL);
   const timeoutSec = clampTimeout(timeout_sec ?? DEFAULT_TIMEOUT);
   if (allow_write === "true" || allow_write === "false") allow_write = allow_write === "true";
   if (typeof allow_write !== "boolean") throw new Error('allow_write 必须是布尔值或字符串 "true"/"false"。');
-  if (GEMINI_IS_AGY) return askAgy({ prompt, dir, m, timeoutSec, allow_write });
+  if (colab === "true" || colab === "false") colab = colab === "true";
+  if (colab && !GEMINI_IS_AGY) throw new Error("colab 仅支持 Antigravity CLI (agy)。");
+  if (colab && allow_write) throw new Error("colab 和 allow_write 不能同时使用。");
+  if (GEMINI_IS_AGY) return askAgy({ prompt, dir, m, timeoutSec: colab && timeout_sec == null ? 900 : timeoutSec, allow_write, colab });
   if (allow_write) throw new Error("allow_write 仅支持 Antigravity CLI (agy)。");
   // 非终端环境下自动进入 headless 模式,提示词从标准输入读取;默认不自动批准工具操作。
   const args = [];
@@ -367,7 +370,7 @@ async function copyAgyImages(dir, conversationId, started) {
 
 // Antigravity CLI: agy -p "<提示词>" --output-format json [--model <slug>]
 // agy 是原生 exe,不经过 shell 启动,提示词作为单独的参数传入,不会被 shell 解析。
-async function askAgy({ prompt, dir, m, timeoutSec, allow_write }) {
+async function askAgy({ prompt, dir, m, timeoutSec, allow_write, colab }) {
   if (prompt.length > 24000)
     throw new Error("提示词太长(Antigravity CLI 模式下上限约 24000 字符),请精简或分段。");
   const args = ["-p", prompt, "--output-format", "json"];
@@ -376,6 +379,12 @@ async function askAgy({ prompt, dir, m, timeoutSec, allow_write }) {
       allowNonWorkspaceAccess: false,
       toolPermission: "request-review",
       permissions: { deny: ["command(*)", "mcp(*)"] },
+    }));
+  } else if (colab) {
+    // 只放行 Colab MCP 的工具(Antigravity 的 mcp_config.json 里名为 colab-mcp 的服务器),终端命令仍禁止
+    args.push("--settings", JSON.stringify({
+      toolPermission: "request-review",
+      permissions: { allow: ["mcp(colab-mcp/*)"], deny: ["command(*)"] },
     }));
   }
   if (m) args.push("--model", m);
@@ -875,6 +884,10 @@ const TOOLS = [
       properties: {
         ...COMMON_PROPS,
         allow_write: { anyOf: [{ type: "boolean" }, { enum: ["true", "false"] }], default: false, description: "仅支持 agy。true 自动批准 cwd 内的文件创建和编辑，并禁止终端命令和 MCP 工具。默认沿用原启动参数。" },
+        colab: {
+          anyOf: [{ type: "boolean" }, { enum: ["true", "false"] }],
+          description: "可选,仅 agy。true = 允许 Gemini 使用 Antigravity 里配置的 Google Colab(colab-mcp)工具,直接在用户浏览器的 Colab 笔记本里写代码、运行;终端命令仍禁止。默认超时 900 秒。Colab 相关任务优先这样交给 Gemini。",
+        },
       },
       required: ["prompt"],
     },

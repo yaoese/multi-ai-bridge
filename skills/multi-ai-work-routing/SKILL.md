@@ -23,7 +23,7 @@ description: 开始任何工作任务时使用：按 GPT、Gemini 和 Claude 各
 | 重要决定的第二意见 | GPT 和 Gemini 各问一遍（`ask_both`） | 三方意见不一致的地方需要多想 |
 | 需要另一个模型特长的专项任务 | 按任务临时决定 | 说明用了谁、为什么 |
 | Unity 项目操作 | `unity_cli` | 走 Unity 官方 CLI，不手改场景 YAML |
-| 需要 GPU、大内存或 Python 环境的计算 | Google Colab（`colab_connect` → `colab_call`） | 本机跑不动或没有环境时，借用浏览器里的 Colab |
+| Google Colab 上的任务（GPU、大内存、Python 计算） | **Gemini**（`ask_gemini` 加 `colab: true`） | Colab 是谷歌产品，Gemini/Antigravity 直接操作最顺；Claude 的 `colab_*` 工具作为备用 |
 
 目标是把三方能力用到极致，同时不浪费额度。具体怎么安排由你决定。
 
@@ -57,11 +57,12 @@ description: 开始任何工作任务时使用：按 GPT、Gemini 和 Claude 各
 
 ## Google Colab
 
-- 先调用 `colab_connect`。它会在用户浏览器里打开一个 Colab 页面；如果 60 秒内没连上，请用户在页面里确认连接后再调一次。
-- 连上后用 `colab_tools` 查看可用工具，再用 `colab_call` 添加并运行单元格。工具名以返回的为准，不要猜。
-- GPT 和 Gemini 不能直接操作 Colab。需要它们写的代码在 Colab 运行时，由你把代码交给 `colab_call`，再把结果转给它们。
-- Colab 的免费 GPU 有额度限制；需要付费的 Colab 计算单元或套餐，先问用户。
-- 不要在 Colab 单元格里写入用户的密码、密钥。
+- **默认交给 Gemini（Antigravity）。** 用 `ask_gemini` 并设 `colab: true`，Gemini 会用 Antigravity 里配置的 colab-mcp 直接在用户浏览器的 Colab 笔记本里写代码、运行。需要先在 `~/.gemini/config/mcp_config.json` 里配置名为 `colab-mcp` 的服务器（见 README）。
+- 给 Gemini 的提示词要写全：任务目标、要写的代码或数据位置、要它报告什么（用了哪些工具、单元格输出原文、出错原样报告）。一次调用里把整件事做完：每次调用都是新的连接，用户可能要在浏览器里重新确认。
+- Gemini 的结果你要核对，再交给用户。
+- Gemini 不可用或额度用完时，用 Claude 自己的 `colab_connect` → `colab_tools` → `colab_call` 作为备用。
+- Colab 免费 GPU 有额度限制；需要付费的计算单元或套餐，先问用户。
+- 不在 Colab 单元格里写入用户的密码、密钥。
 
 ## 长任务
 

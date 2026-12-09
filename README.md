@@ -24,7 +24,7 @@
 | 工具 | 作用 |
 |---|---|
 | `ask_gpt` | 通过 Codex CLI 问 GPT，可附图片 |
-| `ask_gemini` | 通过 Antigravity CLI 问 Gemini |
+| `ask_gemini` | 通过 Antigravity CLI 问 Gemini；`colab: true` 时 Gemini 可以直接操作 Google Colab |
 | `ask_both` | 同一个问题同时问两边，并排返回 |
 | `gpt_image` | 让 GPT 出图并保存到指定文件夹，支持参考图、批量并发（最多 40 张）、断点续跑 |
 | `unity_cli` | 运行 Unity CLI |
@@ -102,7 +102,24 @@ macOS / Linux：
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
-还需要 git。用的时候让 Claude 调用 `colab_connect`，它会在浏览器里打开一个 Colab 笔记本，连上后就能写入和运行代码。GPT 和 Gemini 写的代码，可以由 Claude 交给 Colab 运行。
+还需要 git。有两种用法：
+
+- **交给 Gemini（推荐）**：在 Antigravity 的 MCP 配置 `~/.gemini/config/mcp_config.json` 里加入：
+
+  ```json
+  {
+    "mcpServers": {
+      "colab-mcp": {
+        "command": "uvx",
+        "args": ["git+https://github.com/googlecolab/colab-mcp"],
+        "timeoutSeconds": 600
+      }
+    }
+  }
+  ```
+
+  Windows 上 `command` 建议写完整路径，例如 `C:\\Users\\<你>\\.local\\bin\\uvx.exe`；需要代理时加 `"env": {"HTTPS_PROXY": "http://127.0.0.1:7890"}`。之后 Claude 调用 `ask_gemini` 并传 `colab: true`，Gemini 就会直接操作浏览器里的 Colab。
+- **Claude 自己操作**：调用 `colab_connect`，它会在浏览器里打开一个 Colab 笔记本，连上后用 `colab_call` 写入和运行代码。
 
 ### 6. 装连接器
 
