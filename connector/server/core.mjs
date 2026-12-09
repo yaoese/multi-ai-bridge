@@ -19,7 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const VERSION = "2.7.0";
+export const VERSION = "2.8.0";
 
 // AI_BRIDGE_PROXY(扩展安装界面里填的代理)优先;没填或是未替换的占位符就忽略。
 {
@@ -32,7 +32,7 @@ export const VERSION = "2.7.0";
   for (const k of [
     "AI_BRIDGE_CODEX_CMD", "AI_BRIDGE_GEMINI_CMD", "AI_BRIDGE_GEMINI_MODEL", "AI_BRIDGE_UNITY_CMD",
     "AI_BRIDGE_WORKDIR", "AI_BRIDGE_OUTPUT_DIR", "AI_BRIDGE_ALLOW_FULL_ACCESS", "AI_BRIDGE_FULL_ACCESS_DIRS",
-    "AI_BRIDGE_UVX_CMD", "AI_BRIDGE_COLAB_SPEC", "AI_BRIDGE_CLAUDE_CMD", "AI_BRIDGE_CALLER",
+    "AI_BRIDGE_UVX_CMD", "AI_BRIDGE_COLAB_SPEC", "AI_BRIDGE_CLAUDE_CMD", "AI_BRIDGE_CALLER", "AI_BRIDGE_UNREAL_URL",
   ]) {
     const v = (process.env[k] || "").trim();
     if (!v || v.includes("${")) delete process.env[k];
@@ -455,6 +455,7 @@ async function checkStatus() {
     `GPT 推理强度: 问答 ${ASK_EFFORT || "(Codex 自己的配置)"} / 出图 ${IMAGE_EFFORT}`,
     `完全访问: ${FULL_ACCESS_ALLOWED ? "已允许" : "未允许(默认)"};白名单目录 ${FULL_ACCESS_DIRS.length} 个`,
     await colabStatusLine(),
+    await unrealStatusLine(),
     `调用方: ${CALLER}${NESTED ? "(嵌套调用,只开放状态检查)" : ""};开放的工具: ${VISIBLE_TOOLS.map((t) => t.name).join(", ")}`,
     fs.existsSync(findClaude()) || findClaude() !== "claude" ? `Claude Code: ${findClaude()}` : "Claude Code: 未找到(ask_claude 需要先安装 claude 命令行)",
     "说明: --version 能运行只代表命令已安装;是否已登录要实际提问一次才知道。",
@@ -672,6 +673,100 @@ function codexHasAiBridge() {
     return false;
   }
 }
+// ---------- Unreal Engine 5.8+(官方 Unreal MCP,HTTP) ----------
+// UE 编辑器内置的 MCP 服务器只支持 Streamable HTTP / SSE,默认 http://127.0.0.1:8000/mcp。
+// AI Bridge 作为 HTTP 客户端转发:unreal_tools 列工具,unreal_call 调用。
+const UNREAL_URL = ((process.env.AI_BRIDGE_UNREAL_URL || "").includes("${") ? "" : (process.env.AI_BRIDGE_UNREAL_URL || "").trim()) || "http://127.0.0.1:8000/mcp";
+{
+  const np = (process.env.NO_PROXY || process.env.no_proxy || "").split(",").map((x) => x.trim()).filter(Boolean);
+  for (const h of ["127.0.0.1", "localhost", "::1"]) if (!np.includes(h)) np.push(h);
+  process.env.NO_PROXY = process.env.no_proxy = np.join(",");
+}
+const UE = (globalThis.__aiBridgeUnreal ||= { session: null, nextId: 1, tools: null, url: null });
+
+async function unrealPost(body, timeoutSec) {
+  const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18" };
+  if (UE.session) headers["Mcp-Session-Id"] = UE.session;
+  let res;
+  try {
+    res = await fetch(UNREAL_URL, { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutSec * 1000) });
+  } catch (e) {
+    const why = e.name === "TimeoutError" ? `超时(${timeoutSec} 秒)` : (e.cause?.code || e.message);
+    throw new Error(`连不上 Unreal MCP(${UNREAL_URL}):${why}。请确认 UE 5.8 编辑器已打开项目,并已启用 Unreal MCP 插件、服务器已启动(控制台命令 ModelContextProtocol.StartServer)。`);
+  }
+  const sid = res.headers.get("mcp-session-id");
+  if (sid) UE.session = sid;
+  if (res.status === 202) return null;
+  const text = await res.text();
+  if (res.status === 404 && UE.session && body.method !== "initialize") {
+    UE.session = null;
+    const e = new Error("Unreal MCP 会话已失效");
+    e.expired = true;
+    throw e;
+  }
+  if (!res.ok) throw new Error(`Unreal MCP 返回 HTTP ${res.status}:${text.slice(0, 800)}`);
+  const ct = res.headers.get("content-type") || "";
+  let msgs = [];
+  if (ct.includes("text/event-stream")) {
+    for (const block of text.split(/\r?\n\r?\n/)) {
+      const data = block.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
+      if (data) { try { msgs.push(JSON.parse(data)); } catch {} }
+    }
+  } else if (text.trim()) {
+    const j = JSON.parse(text);
+    msgs = Array.isArray(j) ? j : [j];
+  }
+  const reply = msgs.find((m) => m && m.id === body.id && (m.result !== undefined || m.error !== undefined));
+  if (body.id === undefined) return null;
+  if (!reply) throw new Error(`Unreal MCP 没有返回结果:${text.slice(0, 800)}`);
+  if (reply.error) throw new Error(`Unreal MCP: ${reply.error.message || JSON.stringify(reply.error)}`);
+  return reply.result;
+}
+async function unrealInit() {
+  if (UE.session && UE.url === UNREAL_URL) return;
+  UE.session = null;
+  UE.tools = null;
+  await unrealPost({ jsonrpc: "2.0", id: UE.nextId++, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "ai-bridge", version: VERSION } } }, 30);
+  UE.url = UNREAL_URL;
+  await unrealPost({ jsonrpc: "2.0", method: "notifications/initialized" }, 30).catch(() => {});
+}
+async function unrealRequest(method, params, timeoutSec = 120) {
+  await unrealInit();
+  try {
+    return await unrealPost({ jsonrpc: "2.0", id: UE.nextId++, method, params }, timeoutSec);
+  } catch (e) {
+    if (!e.expired) throw e;
+    UE.url = null;
+    await unrealInit();
+    return await unrealPost({ jsonrpc: "2.0", id: UE.nextId++, method, params }, timeoutSec);
+  }
+}
+async function unrealListTools(force = false) {
+  if (!UE.tools || force) {
+    const r = await unrealRequest("tools/list", {}, 60);
+    UE.tools = r.tools || [];
+  }
+  return UE.tools;
+}
+async function unrealCall(a = {}) {
+  const name = String(a.tool || "").trim();
+  if (!name) throw new Error("缺少 tool(要调用的 Unreal 工具名,先用 unreal_tools 查看)");
+  let args = a.arguments ?? {};
+  if (typeof args === "string") {
+    try { args = JSON.parse(args); } catch { throw new Error("arguments 不是有效的 JSON"); }
+  }
+  const r = await unrealRequest("tools/call", { name, arguments: args }, clampTimeout(Number(a.timeout_sec) || 300));
+  return colabFormat(r).replace("[Colab 工具返回了错误]", "[Unreal 工具返回了错误]");
+}
+async function unrealStatusLine() {
+  try {
+    const t = await unrealListTools(true);
+    return `Unreal MCP: 已连接 ${UNREAL_URL},${t.length} 个工具`;
+  } catch {
+    return `Unreal MCP: 未连接(${UNREAL_URL};需要打开 UE 5.8 编辑器并启动 MCP 服务器)`;
+  }
+}
+
 // ---------- Claude(Claude Code CLI) ----------
 // GPT 和 Gemini 通过这个工具联系 Claude。Claude 桌面版本身没有可供程序调用的接口,
 // 所以走 Claude Code 命令行(claude -p),用的是用户 Claude 订阅里的额度。
@@ -1062,6 +1157,26 @@ const ALL_TOOLS = [
     },
   },
   {
+    name: "unreal_tools",
+    description:
+      "列出 Unreal Engine 5.8 编辑器内置 MCP 服务器(Epic 官方 Unreal MCP)提供的工具及参数。UE 会提供 list_toolsets / describe_toolsets / describe_tools / call_tool 等工具,用来查找并调用 Actor、蓝图、材质、Niagara、Sequencer、PCG 等编辑器功能。需要 UE 编辑器已打开项目并启动 MCP 服务器。",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "unreal_call",
+    description:
+      "调用一个 Unreal MCP 工具(工具名和参数见 unreal_tools),例如先 list_toolsets 再 describe_tools,最后用 call_tool 执行。UE 的工具在游戏线程上逐个执行,不要并发调用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tool: { type: "string", description: "Unreal MCP 工具名。" },
+        arguments: { type: "object", description: "传给该工具的参数对象。" },
+        timeout_sec: { type: "integer", description: "可选。超时秒数,默认 300。" },
+      },
+      required: ["tool"],
+    },
+  },
+  {
     name: "colab_connect",
     description:
       "连接 Google Colab(官方 colab-mcp):在本机启动 Colab MCP 服务器,并在用户浏览器里打开一个 Colab 笔记本页面等待连接(最多约 60 秒)。连上后返回可用的笔记本工具列表(添加/编辑单元格、运行代码等),之后用 colab_call 调用。适合需要 GPU、大内存或 Python 环境的计算任务。首次启动要下载依赖,可能较慢。",
@@ -1137,6 +1252,12 @@ async function callToolDirect(name, a = {}) {
       const r = await askClaude({ ...a, prompt: needPrompt(a.prompt) });
       return `${r.text}\n\n[Claude / Claude Code CLI,用时 ${(r.ms / 1000).toFixed(1)} 秒]`;
     }
+    case "unreal_tools": {
+      const t = await unrealListTools(true);
+      return t.length ? colabToolSummary(t) : "Unreal MCP 没有返回工具。";
+    }
+    case "unreal_call":
+      return await unrealCall(a);
     case "colab_connect":
       return await colabConnect(a);
     case "colab_tools": {
@@ -1154,7 +1275,7 @@ async function callToolDirect(name, a = {}) {
 
 
 export const INSTRUCTIONS =
-  "用 ask_gpt / ask_gemini / ask_both 让本机的 GPT 和 Gemini 参与同一任务;用 gpt_image 让 GPT 生成图片(可用 images 附参考图);用 unity_cli 直接运行本机的 Unity CLI;需要 GPU 或 Python 计算时用 colab_connect 连接用户浏览器里的 Google Colab,再用 colab_call 写入和运行代码(GPT/Gemini 写的代码也可以这样交给 Colab 运行)。它们看不到当前对话,提示词要自带背景。返回 job_id 时用 job_result 取结果,不要重发任务。";
+  "用 ask_gpt / ask_gemini / ask_both 让本机的 GPT 和 Gemini 参与同一任务;用 gpt_image 让 GPT 生成图片(可用 images 附参考图);用 unity_cli 直接运行本机的 Unity CLI;操作 Unreal Engine 5.8 编辑器时用 unreal_tools / unreal_call;需要 GPU 或 Python 计算时用 colab_connect 连接用户浏览器里的 Google Colab,再用 colab_call 写入和运行代码(GPT/Gemini 写的代码也可以这样交给 Colab 运行)。它们看不到当前对话,提示词要自带背景。返回 job_id 时用 job_result 取结果,不要重发任务。";
 // 按调用方过滤工具:不给调用方开放"问自己"的工具;被 AI Bridge 嵌套启动时只开放状态检查。
 const HIDE = {
   claude: ["ask_claude"],

@@ -30,6 +30,7 @@
 | `gpt_image` | 让 GPT 出图并保存到指定文件夹，支持参考图、批量并发（最多 40 张）、断点续跑 |
 | `ask_claude` | 通过 Claude Code 命令行问 Claude（给 GPT、Gemini 用；需要安装 Claude Code） |
 | `unity_cli` | 运行 Unity CLI |
+| `unreal_tools` / `unreal_call` | 转发到 UE 5.8 编辑器内置的官方 Unreal MCP（HTTP，默认 `http://127.0.0.1:8000/mcp`），操作 Actor、蓝图、材质、Niagara、Sequencer 等 |
 | `colab_connect` | 启动 colab-mcp，在浏览器里打开 Colab 并等待连接（连接会一直保持，核心热更新也不断开） |
 | `colab_tools` | 列出 Colab 笔记本工具（添加、编辑、运行单元格等） |
 | `colab_call` | 调用某个 Colab 笔记本工具；图片结果会保存到本机 |
@@ -181,6 +182,7 @@ AI Bridge 也可以注册成 Codex 和 Antigravity 自己的 MCP 服务器，这
 | Gemini 默认模型 | 留空用 agy 的默认模型 |
 | 允许完全访问 | **危险，默认关闭**。见下方安全说明 |
 | 完全访问目录 | 只在这些目录里自动关闭 GPT 的沙箱（多个目录用 `;` 分隔，macOS/Linux 用 `:`） |
+| Unreal MCP 地址 | 环境变量 `AI_BRIDGE_UNREAL_URL`，默认 `http://127.0.0.1:8000/mcp`。UE 里要启用 Unreal MCP 和 All Toolsets 插件 |
 | 核心目录（开发用） | 指向一个放着 `ai-bridge-core.mjs` 的文件夹，改了文件会自动热更新，不用重装扩展 |
 
 ### macOS 找不到命令？

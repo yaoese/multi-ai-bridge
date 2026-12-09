@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "ai-bridge",
   "display_name": "AI Bridge (GPT + Gemini)",
-  "version": "2.7.0",
+  "version": "2.8.0",
   "description": "让 Claude 通过本机已登录的 Codex CLI、Antigravity CLI 和 Unity CLI，协调 GPT、Gemini 一起工作：问答、并排对比、GPT 出图、操作 Unity、在 Google Colab 里运行代码。",
   "author": {
     "name": "multi-ai-bridge contributors"
@@ -49,6 +49,14 @@
     {
       "name": "unity_cli",
       "description": "在本机运行 Unity CLI，查看和操控 Unity 编辑器与项目"
+    },
+    {
+      "name": "unreal_tools",
+      "description": "列出 UE 5.8 Unreal MCP 工具"
+    },
+    {
+      "name": "unreal_call",
+      "description": "调用 UE 5.8 Unreal MCP 工具"
     },
     {
       "name": "colab_connect",
