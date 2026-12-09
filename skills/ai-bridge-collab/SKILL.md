@@ -1,6 +1,6 @@
 ---
 name: ai-bridge-collab
-description: 用户提到 AI 连接器、AI Bridge，或要你和 Claude、GPT、Gemini 一起讨论、互相审阅、分工时使用：通过 ai-bridge 的 MCP 工具（ask_claude、ask_gpt、ask_gemini 等）联系其他 AI。
+description: 用户提到 AI 连接器、AI Bridge，或任务需要第二意见、方案审阅、出图、Colab 计算、操作 Unreal 或 Unity 时使用：主动通过 ai-bridge 的 MCP 工具（ask_claude、ask_gpt、ask_gemini 等）联系其他 AI 分工。
 ---
 
 # AI 连接器（AI Bridge）：和其他 AI 协作
@@ -21,8 +21,20 @@ description: 用户提到 AI 连接器、AI Bridge，或要你和 Claude、GPT�
 | `gpt_image` | 让 GPT 出图。Gemini 才能看到 |
 | `colab_connect` / `colab_tools` / `colab_call` | 连接并操作用户浏览器里的 Google Colab |
 | `unity_cli` | 运行本机的 Unity CLI |
+| `unreal_tools` / `unreal_call` | 操作 UE 5.8 编辑器（也可以直接用你自己配置的 `unreal-mcp` 服务器） |
 | `job_result` | 任务超过约 55 秒会先返回 `job_id`，用它取结果，不要重发 |
 | `bridge_status` | 检查各个 AI 和工具是否可用 |
+
+## 什么时候主动用（不必等用户开口）
+
+用户已经授权：需要时你可以自己决定调用，事后告诉用户用了谁、做了什么。
+
+- **重要决定要第二意见**：核心方案、技术路线、数值框架、视觉方向，问 Claude（和另一个 AI）再综合。
+- **需要出图**：Gemini 用 `gpt_image` 让 GPT 出图；GPT 自己出图。
+- **Google Colab 计算**（GPU、大内存、Python）：优先交给 Gemini（`ask_gemini` 加 `colab: true`）；你是 Gemini 就直接用自己的 colab-mcp。
+- **Unreal Engine 5.8**：直接用你自己配置的 `unreal-mcp` 服务器操作编辑器。UE 的工具一次只能执行一个，同一时间只让一个 AI 操作。
+- **代码或方案审阅**：做完较大的改动后，可以请 Claude 审一遍。
+- 小事（查事实、润色一句话、常规判断）自己做，不要调用，节省额度。
 
 ## 怎么用
 
